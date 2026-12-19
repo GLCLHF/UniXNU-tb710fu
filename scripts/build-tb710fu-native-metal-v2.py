@@ -24,7 +24,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-CAIHONG_COMMIT = "cc0a82ec2bb4796e007ac712348a45fdab13546a"
+CAIHONG_COMMIT = "d6e55af82d1837190fa1b8ce22e22ba328f6c66d"
 CAIHONG_DRIVER = "drivers/PadNativeMetal"
 EXPECTED_MESA_COMMIT = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
 TRIPLE = "arm64e-apple-macos27.0"
@@ -37,27 +37,7 @@ MESA_COMPILER_PATCHES = (
     "patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch",
 )
 
-DEVICE_NATIVE_METAL_PATCHES = (
-    "patches/native-metal/0001-reflect-air-stage-input-attributes.patch",
-    "patches/native-metal/0002-vfd-convert-int-vertex-attr-to-float-stage-in.patch",
-    "patches/native-metal/0003-a750-use-late-z-for-fs-kill-draws.patch",
-    "patches/native-metal/0004-universal-high-refresh-rate-displaylink-unlock.patch",
-    "patches/native-metal/0005-a750-route-linear-color-passes-to-sysmem.patch",
-    "patches/native-metal/0006-a750-fix-fs-prefetch-ij-write-disable.patch",
-    "patches/native-metal/0007-forward-additional-compiler-arguments.patch",
-    "patches/native-metal/0008-refresh-recycled-video-surfaces.patch",
-    "patches/native-metal/0009-coreimage-msl-headers.patch",
-    "patches/native-metal/0010-argument-encoder-buffer-binding.patch",
-    "patches/native-metal/0011-weather-depth-and-arguments.patch",
-    "patches/native-metal/0012-vertex-buffer-address-table.patch",
-    "patches/native-metal/0013-a750-promote-fp16-near-subnormal-to-fp32.patch",
-    "patches/native-metal/0014-skip-ubwc-pool-zero-for-private-rt.patch",
-    "patches/native-metal/0015-upstream-queue-priorities-and-present.patch",
-    "patches/native-metal/0016-upstream-shorten-submit-lock.patch",
-    "patches/native-metal/0017-a750-scope-linear-fetch-order.patch",
-    "patches/native-metal/0018-a750-gmem-linear-composition.patch",
-    "patches/native-metal/0019-a750-reuse-viewport.patch",
-)
+DEVICE_NATIVE_METAL_PATCHES = ()
 
 DEVICE_MESA_COMPILER_PATCHES = (
     "patches/mesa/opd2404-a7xx-ir3-quirks.patch",
@@ -655,7 +635,7 @@ def build_native_metal_v2(
         "driver_subdir": CAIHONG_DRIVER,
         "driver_rev": driver_rev,
         "driver_patches": {rel: sha256_file(device_root / rel) for rel in DEVICE_NATIVE_METAL_PATCHES},
-        "driver_patch_sha256": sha256_file(patches[0]),
+        "driver_patch_sha256": (sha256_file(patches[0]) if patches else "none"),
         "target": "macos27",
         "mesa_compiler_commit": EXPECTED_MESA_COMMIT,
         "m2v_runtime": False,
