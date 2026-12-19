@@ -504,8 +504,9 @@ def build_native_metal_v2(
     ]
     ir3_src = air_dir / "src/ir3_pipeline.cpp"
     ir3_txt = ir3_src.read_text(encoding="utf-8")
-    if "ir3_nir_cap_icache_loop_unroll(nir);" in ir3_txt:
-        ir3_src.write_text(ir3_txt.replace("ir3_nir_cap_icache_loop_unroll(nir);", "(void)nir; /* ir3_nir_cap_icache_loop_unroll not in pinned Mesa */"), encoding="utf-8")
+    ir3_txt = ir3_txt.replace("ir3_nir_cap_icache_loop_unroll(nir);", "(void)nir; /* ir3_nir_cap_icache_loop_unroll not in pinned Mesa */")
+    ir3_txt = ir3_txt.replace("void ir3_sched_set_tight_sy_cap(int cap);", "static inline void ir3_sched_set_tight_sy_cap(int cap) { (void)cap; }")
+    ir3_src.write_text(ir3_txt, encoding="utf-8")
     air_objs = []
     for name in AIR_SOURCES:
         src = air_dir / "src" / name
