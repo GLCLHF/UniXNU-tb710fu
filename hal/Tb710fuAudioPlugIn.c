@@ -179,6 +179,8 @@ static void initTimebase(void)
     gHostTicksPerFrame = (1000000000.0 * (Float64)tb.denom) / ((Float64)tb.numer * kSampleRate);
 }
 
+static Float32 scalarToDb(Float32 s);
+
 static int connectService(void)
 {
     if (gShared) return 0;
