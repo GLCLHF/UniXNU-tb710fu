@@ -63,7 +63,7 @@ if args.target in ("ios", "macos"):
             for goal in ("build_generated", "libcrypto.a"):
                 subprocess.run(["make", "-s", f"-j{args.jobs}", "CNF_CFLAGS=-arch arm64e",
                                 goal], cwd=source, env=env, check=True)
-            subprocess.run(["lipo", "-verify_arch", "arm64e", source / lib.name], check=True)
+            subprocess.run(["lipo", source / lib.name, "-verify_arch", "arm64e"], check=True)
             stage = base / "static"
             stage.mkdir()
             shutil.copytree(source / "include/openssl", stage / "include/openssl")

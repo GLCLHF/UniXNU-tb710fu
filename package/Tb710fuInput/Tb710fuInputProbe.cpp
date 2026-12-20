@@ -2906,8 +2906,9 @@ void keys_start(void)
                             } else if (evt == TB710FU_POGO_EVT_TOUCH && plen >= 3) {
                                 struct TpState {
                                     uint8_t prev_count, max_fingers, prev_buttons, gesture_fired, moved;
+                                    uint8_t tap_drag_armed, tap_dragging;
                                     int32_t acc_x, acc_y, acc_scroll_y, total_dx, total_dy;
-                                    uint64_t down_time; uint32_t active_mask; int32_t fx[16], fy[16];
+                                    uint64_t down_time, last_tap_up; uint32_t active_mask; int32_t fx[16], fy[16];
                                 };
                                 static TpState tp = {};
                                 auto iabs32 = [](int32_t v) -> int32_t { return v < 0 ? -v : v; };
@@ -2933,19 +2934,29 @@ void keys_start(void)
                                 uint8_t buttons = ((raw_btn & 1u) && (active >= 2 || (active == 0 && tp.prev_buttons == 2u))) ? 2u : raw_btn;
                                 int8_t out_dx = 0, out_dy = 0, out_wheel = 0;
                                 if (active == 0) {
-                                    if (tp.prev_count > 0u && !tp.moved && !tp.gesture_fired && raw_btn == 0u && tp.prev_buttons == 0u && (now - tp.down_time) < 5760000ull) {
-                                        pogo_mouse_submit((tp.max_fingers >= 2u) ? 2u : 1u, 0, 0, 0);
+                                    if (tp.tap_dragging) {
+                                        tp.tap_dragging = 0u; tp.tap_drag_armed = 0u; tp.last_tap_up = 0ull;
+                                        buttons = raw_btn;
+                                    } else if (tp.prev_count > 0u && !tp.moved && !tp.gesture_fired && raw_btn == 0u && tp.prev_buttons == 0u && (now - tp.down_time) < 5760000ull) {
+                                        const uint8_t tap_btn = (tp.max_fingers >= 2u) ? 2u : 1u;
+                                        pogo_mouse_submit(tap_btn, 0, 0, 0);
                                         pogo_mouse_submit(0u, 0, 0, 0);
+                                        tp.last_tap_up = (tap_btn == 1u) ? now : 0ull;
+                                    } else {
+                                        tp.last_tap_up = 0ull;
                                     }
-                                    tp.prev_count = 0u; tp.max_fingers = 0u; tp.gesture_fired = 0u; tp.moved = 0u; tp.active_mask = 0u;
+                                    tp.prev_count = 0u; tp.max_fingers = 0u; tp.gesture_fired = 0u; tp.moved = 0u; tp.tap_drag_armed = 0u; tp.active_mask = 0u;
                                     tp.acc_x = tp.acc_y = tp.acc_scroll_y = tp.total_dx = tp.total_dy = 0;
                                     if (buttons != tp.prev_buttons) { tp.prev_buttons = buttons; pogo_mouse_submit(buttons, 0, 0, 0); }
                                 } else {
                                     if (tp.prev_count == 0u) {
                                         tp.down_time = now; tp.max_fingers = (uint8_t)active; tp.gesture_fired = tp.moved = 0u;
+                                        tp.tap_dragging = 0u;
+                                        tp.tap_drag_armed = (active == 1 && raw_btn == 0u && tp.last_tap_up != 0ull && (now - tp.last_tap_up) < 7200000ull) ? 1u : 0u;
                                         tp.acc_x = tp.acc_y = tp.acc_scroll_y = tp.total_dx = tp.total_dy = 0;
                                     } else if (active != (int)tp.prev_count) {
                                         if ((uint8_t)active > tp.max_fingers) tp.max_fingers = (uint8_t)active;
+                                        tp.tap_drag_armed = 0u; tp.tap_dragging = 0u;
                                         tp.acc_x = tp.acc_y = tp.acc_scroll_y = tp.total_dx = tp.total_dy = 0;
                                     } else {
                                         const uint32_t common = cur_mask & tp.active_mask;
@@ -2959,6 +2970,9 @@ void keys_start(void)
                                             tp.total_dx += rdx; tp.total_dy += rdy;
                                             if (iabs32(tp.total_dx) > 14 || iabs32(tp.total_dy) > 14) tp.moved = 1u;
                                             if (active == 1) {
+                                                if (tp.tap_drag_armed && !tp.tap_dragging && (iabs32(tp.total_dx) > 6 || iabs32(tp.total_dy) > 6)) {
+                                                    tp.tap_dragging = 1u;
+                                                }
                                                 const int32_t mag = iabs32(rdx) + iabs32(rdy), gain = (mag < 6) ? 10 : (mag < 16 ? 15 : 22);
                                                 tp.acc_x += rdx * gain; tp.acc_y += rdy * gain;
                                                 const int32_t sx = tp.acc_x / 16, sy = tp.acc_y / 16;
@@ -2975,6 +2989,7 @@ void keys_start(void)
                                     }
                                     tp.prev_count = (uint8_t)active; tp.active_mask = cur_mask;
                                     for (int id = 0; id < 16; ++id) if (cur_mask & (1u << id)) { tp.fx[id] = cur_fx[id]; tp.fy[id] = cur_fy[id]; }
+                                    if (tp.tap_dragging) buttons |= 1u;
                                     if (buttons != tp.prev_buttons || out_dx != 0 || out_dy != 0 || out_wheel != 0) {
                                         tp.prev_buttons = buttons; pogo_mouse_submit(buttons, out_dx, out_dy, out_wheel);
                                     }
