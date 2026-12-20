@@ -24,8 +24,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-CAIHONG_COMMIT = "d6e55af82d1837190fa1b8ce22e22ba328f6c66d"
-CAIHONG_DRIVER = "drivers/PadNativeMetal"
+CAIHONG_COMMIT = "cb6ca421255af4d34d3e05e18195835dc6f2e3f8"
+CAIHONG_DRIVER = ""
 EXPECTED_MESA_COMMIT = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
 TRIPLE = "arm64e-apple-macos27.0"
 RUST_TRIPLE = "arm64e-apple-darwin"
@@ -390,7 +390,7 @@ def build_native_metal_v2(
 ) -> dict:
     driver_rev = capture(["git", "-C", source, "rev-parse", "HEAD"])
     driver_subdir = capture(["git", "-C", source, "rev-parse", "--show-prefix"])
-    require(driver_rev == CAIHONG_COMMIT and driver_subdir == CAIHONG_DRIVER + "/",
+    require(driver_rev == CAIHONG_COMMIT and driver_subdir in ("", CAIHONG_DRIVER + "/"),
             f"Expected caihong {CAIHONG_COMMIT}:{CAIHONG_DRIVER}, got {driver_rev}:{driver_subdir}")
     dirty = capture(["git", "-C", source, "status", "--porcelain", "--untracked-files=all", "--", "."])
     require(not dirty, f"Caihong driver checkout has local changes:\n{dirty}")
@@ -407,7 +407,7 @@ def build_native_metal_v2(
     source_view = work / "PadNativeMetal"
     if source_view.exists():
         shutil.rmtree(source_view)
-    shutil.copytree(source, source_view)
+    shutil.copytree(source, source_view, ignore=shutil.ignore_patterns(".git"))
     for patch in patches:
         run(["git", "apply", "--no-index", "--check", patch], cwd=source_view)
         run(["git", "apply", "--no-index", patch], cwd=source_view)
@@ -502,11 +502,7 @@ def build_native_metal_v2(
         "-DHAVE_TIMESPEC_GET=1",
         "-DHAVE_STRUCT_TIMESPEC=1",
     ]
-    ir3_src = air_dir / "src/ir3_pipeline.cpp"
-    ir3_txt = ir3_src.read_text(encoding="utf-8")
-    ir3_txt = ir3_txt.replace("ir3_nir_cap_icache_loop_unroll(nir);", "(void)nir; /* ir3_nir_cap_icache_loop_unroll not in pinned Mesa */")
-    ir3_txt = ir3_txt.replace("void ir3_sched_set_tight_sy_cap(int cap);", "static inline void ir3_sched_set_tight_sy_cap(int cap) { (void)cap; }")
-    ir3_src.write_text(ir3_txt, encoding="utf-8")
+    # Upstream NativeMetal@cb6ca421 provides __attribute__((weak)) Mesa stubs natively.
     air_objs = []
     for name in AIR_SOURCES:
         src = air_dir / "src" / name
@@ -634,7 +630,7 @@ def build_native_metal_v2(
         "board": "tb710fu",
         "chip_id": "0x43051401",
         "driver": "NativeAdrenoMetalV2",
-        "driver_repository": "https://github.com/breezeczz/UniXNU-caihong",
+        "driver_repository": "https://github.com/UniXNU/NativeMetal",
         "driver_subdir": CAIHONG_DRIVER,
         "driver_rev": driver_rev,
         "driver_patches": {rel: sha256_file(device_root / rel) for rel in DEVICE_NATIVE_METAL_PATCHES},
