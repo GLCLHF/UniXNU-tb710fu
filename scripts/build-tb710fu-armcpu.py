@@ -86,11 +86,11 @@ def transform_armcpu(text):
          'extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));\n'
          'extern "C" bool sheng_sched_has_active_gpu_render (void) __attribute__((weak_import));',
          'extern "C" boolean_t (*arm64_platform_idle_enter_hook) (cpu_id_t cpu_id, boolean_t no_local_timer,\n'
-         '                                                        boolean_t (*migrate_local_timers) (void));\n'
-         'extern "C" void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id);\n'
-         'extern "C" volatile uint32_t native_legacy_panel_off;\n'
+         '                                                        boolean_t (*migrate_local_timers) (void)) __attribute__((weak_import));\n'
+         'extern "C" void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id) __attribute__((weak_import));\n'
+         'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
          'extern "C" __attribute__((weak)) volatile uint32_t native_external_display_active = 0;\n'
-         'extern "C" volatile uint32_t sheng_system_sleeping;\n'
+         'extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));\n'
          'extern "C" __attribute__((weak)) bool sheng_sched_has_active_gpu_render (void) { return false; }'),
         # Always install PSCI idle hooks (safe mode=0 WFI by default unless armcpu-psci-idle=N)
         # so runtime testing (`psci 3` canary / `psci 2` adaptive / `psci 0` off) works via COM11.
@@ -275,7 +275,7 @@ def main():
         '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
         '-Wno-c99-designator', '-Wno-reorder-init-list',
         '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier',
-        '-Wno-overriding-option', '-I', str(tree / '.cache/xnu-work/osfmk'), '-I', str(driver),
+        '-Wno-overriding-option', '-Wno-tautological-pointer-compare', '-Wno-pointer-bool-conversion', '-I', str(tree / '.cache/xnu-work/osfmk'), '-I', str(driver),
     ])
     cmd = [f'--target={target.TRIPLE}' if v.startswith('--target=') else v for v in cmd]
     (out / 'compile-command.json').write_text(json.dumps(cmd, indent=2) + '\n')
