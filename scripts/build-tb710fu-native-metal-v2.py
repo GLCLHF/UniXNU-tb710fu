@@ -441,8 +441,8 @@ def build_native_metal_v2(
     old_sh = "    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);"
     new_sh = (
         "    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);\n"
-        "    if (!p0NeedsShadow && nm_v2_is_window_server_proc() && !bindBiPlanarYCbCr && planeCount <= 1 &&\n"
-        "        nm_v2_is_strict_ro_texture_usage(desc.usage) && !(desc.width == 3200u && desc.height == 2000u)) {\n"
+        "    if (!p0NeedsShadow && !bindBiPlanarYCbCr && planeCount <= 1 &&\n"
+        "        !(desc.width == 3200u && desc.height == 2000u)) {\n"
         "        p0NeedsShadow = YES;\n"
         "    }"
     )

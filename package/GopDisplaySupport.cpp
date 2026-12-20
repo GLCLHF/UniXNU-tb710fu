@@ -2463,3 +2463,154 @@ extern "C" void native_adreno_display_fence_wait(void)
 {
 }
 #endif /* !XNU_TB710FU_A750 */
+
+// ---- Live 3200x2000 Direct Scanout Hardware Framebuffer Dump (`COM11 dump`) ----
+namespace {
+IOMemoryDescriptor *volatile gLastDirectMem = nullptr;
+volatile uint64_t gLastDirectOff = 0;
+volatile uint64_t gLastDirectStride = 0;
+volatile uint64_t gLastDirectSeq = 0;
+
+bool parseU32(const char *&p, uint32_t &out)
+{
+    while (*p == ' ') ++p;
+    if (*p < '0' || *p > '9') return false;
+    uint32_t v = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10u + uint32_t(*p++ - '0');
+    }
+    out = v;
+    return true;
+}
+} // namespace
+
+extern "C" void tb710fu_gop_note_direct(IOMemoryDescriptor *mem, uint64_t off, uint64_t stride)
+{
+    __atomic_store_n(&gLastDirectMem, mem, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLastDirectOff, off, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLastDirectStride, stride, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gLastDirectSeq, 1u, __ATOMIC_RELEASE);
+}
+
+extern "C" void tb710fu_gop_dump_cmd(const char *arg, void (*emit)(const char *, size_t))
+{
+    if (!emit) return;
+    auto send = [emit](const char *s) { emit(s, strlen(s)); };
+    char line[320];
+    IOMemoryDescriptor *mem = __atomic_load_n(&gLastDirectMem, __ATOMIC_ACQUIRE);
+    const uint64_t off = __atomic_load_n(&gLastDirectOff, __ATOMIC_ACQUIRE);
+    const uint64_t stride = __atomic_load_n(&gLastDirectStride, __ATOMIC_ACQUIRE);
+    const uint64_t seq = __atomic_load_n(&gLastDirectSeq, __ATOMIC_ACQUIRE);
+    if (!mem || stride < 12800u) {
+        snprintf(line, sizeof(line), "TB710FU DUMP error reason=no-direct-surface seq=%llu stride=%llu\n",
+                 (unsigned long long)seq, (unsigned long long)stride);
+        send(line);
+        return;
+    }
+    bool isRect = false;
+    const char *p = arg ? arg : "";
+    while (*p == ' ') ++p;
+    if (strncmp(p, "rect", 4) == 0 && (p[4] == ' ' || p[4] == '\0')) {
+        isRect = true; p += 4;
+    } else if (strncmp(p, "stats", 5) == 0 && (p[5] == ' ' || p[5] == '\0')) {
+        p += 5;
+    }
+    uint32_t x0 = 0, y0 = 0, w = 3200, h = 2000;
+    if (parseU32(p, x0)) {
+        if (!parseU32(p, y0) || !parseU32(p, w) || !parseU32(p, h)) {
+            send("TB710FU DUMP error reason=syntax (use: dump [stats|rect] [x y w h])\n");
+            return;
+        }
+    }
+    if (x0 >= 3200u || y0 >= 2000u || w == 0u || h == 0u || x0 + w > 3200u || y0 + h > 2000u) {
+        send("TB710FU DUMP error reason=bounds\n");
+        return;
+    }
+    if (isRect && (w > 256u || h > 256u || uint64_t(w) * uint64_t(h) > 32768ull)) {
+        send("TB710FU DUMP error reason=rect-too-large (max 256x256, 32768 px)\n");
+        return;
+    }
+    IOMemoryMap *map = mem->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
+    if (!map || !map->getVirtualAddress() || map->getLength() < off + uint64_t(y0 + h) * stride) {
+        OSSafeReleaseNULL(map);
+        send("TB710FU DUMP error reason=map-failed\n");
+        return;
+    }
+    const uintptr_t base = static_cast<uintptr_t>(map->getVirtualAddress()) + static_cast<uintptr_t>(off);
+    for (uint32_t row = 0; row < h; ++row) {
+        const uintptr_t rowPtr = base + uintptr_t(y0 + row) * uintptr_t(stride) + uintptr_t(x0) * 4u;
+        const size_t bytes = size_t(w) * 4u;
+        uintptr_t a = rowPtr & ~uintptr_t(63u);
+        const uintptr_t e = rowPtr + bytes;
+        for (; a < e; a += 64u) {
+            __asm__ volatile("dc ivac, %0" :: "r"(a) : "memory");
+        }
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    if (!isRect) {
+        uint64_t pureBlack = 0, nearBlack = 0, grayLow = 0, grayMid = 0, bright = 0, colored = 0, badRun16 = 0;
+        uint32_t sampleRgb[4] = {}, sampleX[4] = {}, sampleY[4] = {};
+        unsigned sampleN = 0;
+        for (uint32_t y = 0; y < h; ++y) {
+            const auto *px = reinterpret_cast<const uint32_t *>(base + uintptr_t(y0 + y) * uintptr_t(stride)) + x0;
+            uint32_t runGray = 0;
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint32_t bgra = px[x];
+                const uint8_t b = bgra & 0xffu, g = (bgra >> 8) & 0xffu, r = (bgra >> 16) & 0xffu;
+                const uint8_t mx = (r > g ? (r > b ? r : b) : (g > b ? g : b));
+                const uint8_t mn = (r < g ? (r < b ? r : b) : (g < b ? g : b));
+                if (mx == 0u) { ++pureBlack; runGray = 0; }
+                else if (mx <= 8u) { ++nearBlack; runGray = 0; }
+                else if ((mx - mn) <= 12u && mx <= 140u) {
+                    if (mx <= 48u) ++grayLow; else ++grayMid;
+                    ++runGray;
+                    if (runGray == 16u) ++badRun16;
+                    if (sampleN < 4u && mx >= 20u) {
+                        sampleRgb[sampleN] = (uint32_t(r) << 16) | (uint32_t(g) << 8) | b;
+                        sampleX[sampleN] = x0 + x; sampleY[sampleN] = y0 + y;
+                        ++sampleN;
+                    }
+                } else if (mx > 140u) { ++bright; runGray = 0; }
+                else { ++colored; runGray = 0; }
+            }
+        }
+        snprintf(line, sizeof(line),
+                 "TB710FU DUMP stats seq=%llu rect=%u,%u,%u,%u blk=%llu near=%llu glow=%llu gmid=%llu brt=%llu col=%llu run16=%llu\n",
+                 (unsigned long long)seq, x0, y0, w, h,
+                 (unsigned long long)pureBlack, (unsigned long long)nearBlack,
+                 (unsigned long long)grayLow, (unsigned long long)grayMid,
+                 (unsigned long long)bright, (unsigned long long)colored,
+                 (unsigned long long)badRun16);
+        send(line);
+        for (unsigned i = 0; i < sampleN; ++i) {
+            snprintf(line, sizeof(line), "TB710FU DUMP sample[%u] (%u,%u) rgb=%06x\n",
+                     i, sampleX[i], sampleY[i], sampleRgb[i]);
+            send(line);
+        }
+    } else {
+        snprintf(line, sizeof(line), "TB710FU DUMP begin seq=%llu rect=%u,%u,%u,%u fmt=RGB24\n",
+                 (unsigned long long)seq, x0, y0, w, h);
+        send(line);
+        static const char kHex[] = "0123456789abcdef";
+        char rowBuf[64 * 6 + 32];
+        for (uint32_t y = 0; y < h; ++y) {
+            const auto *px = reinterpret_cast<const uint32_t *>(base + uintptr_t(y0 + y) * uintptr_t(stride)) + x0;
+            for (uint32_t xOff = 0; xOff < w; xOff += 48u) {
+                const uint32_t chunk = (w - xOff < 48u) ? (w - xOff) : 48u;
+                int n = snprintf(rowBuf, sizeof(rowBuf), "D %u %u ", y, xOff);
+                for (uint32_t k = 0; k < chunk; ++k) {
+                    const uint32_t bgra = px[xOff + k];
+                    const uint8_t r = (bgra >> 16) & 0xffu, g = (bgra >> 8) & 0xffu, b = bgra & 0xffu;
+                    rowBuf[n++] = kHex[r >> 4]; rowBuf[n++] = kHex[r & 15u];
+                    rowBuf[n++] = kHex[g >> 4]; rowBuf[n++] = kHex[g & 15u];
+                    rowBuf[n++] = kHex[b >> 4]; rowBuf[n++] = kHex[b & 15u];
+                }
+                rowBuf[n++] = '\n';
+                emit(rowBuf, size_t(n));
+            }
+        }
+        send("TB710FU DUMP end\n");
+    }
+    map->release();
+}

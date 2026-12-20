@@ -45,6 +45,8 @@ extern int tb710fu_panel_switch_hz(unsigned targetHz)
     __attribute__((weak_import));
 extern void tb710fu_gop_frame_command(const char *arg, void (*emit)(const char *, size_t))
     __attribute__((weak_import));
+extern void tb710fu_gop_dump_cmd(const char *arg, void (*emit)(const char *, size_t))
+    __attribute__((weak_import));
 /* Interactive shell verbs. They live in BootWatchdogPolicy.c, which is built
  * from a kern_exec.o.json record (BSD KPI, no IOKit). Keeping them weak means
  * CDC still links and enumerates if that archive is absent; the shell then
@@ -785,7 +787,7 @@ static unsigned cdc_verb(const char *verb)
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
         "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu",
         "bl", "input", "wifi", "type", "cpu", "tail", "power", "cores",
-        "threads", "iris", "psci", "sleeppsci"
+        "threads", "iris", "psci", "sleeppsci", "dump"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -1174,6 +1176,10 @@ static void cdc_exec_pending_cmd(void)
         } else {
             cdc_log("TB710FU SHELL: sleeppsci cur=0x%x\n", (unsigned)armcpu_sleep_psci_control(0, 0));
         }
+        return;
+    } else if (cmd == 26u) {
+        if (tb710fu_gop_dump_cmd) tb710fu_gop_dump_cmd(gRxArg, tb710fu_cdc_log_tap_append);
+        else cdc_log("TB710FU SHELL: dump unavailable\n");
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
