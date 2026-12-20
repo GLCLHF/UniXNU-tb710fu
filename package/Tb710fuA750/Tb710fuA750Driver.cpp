@@ -1188,9 +1188,12 @@ int stageGmuFirmwareAndHfi()
     unsigned ackMask = 0;
     AdrenoHfiStatus x = hfiExchange(15u, payload, n, hdr, err);
     if (x == AdrenoHfiSuccess) ackMask |= 1u << 1;
-    const AdrenoHfiStartupStage nextStages[] = {AdrenoHfiStageBandwidth, AdrenoHfiStageCoreStart, AdrenoHfiStageStart};
+    const AdrenoHfiStartupStage nextStages[] = {
+        AdrenoHfiStageBandwidth, AdrenoHfiStageIfpc, AdrenoHfiStageCoreStart, AdrenoHfiStageStart
+    };
     for (const auto stage : nextStages) {
         if (x != AdrenoHfiSuccess) break;
+        if (stage == AdrenoHfiStageIfpc && !hfiCfg.enable_ifpc) continue;
         uint32_t msgId = 0;
         if (AdrenoHfiStartupEncode(&hfiCfg, stage, &msgId, payload, 160, &n) != AdrenoHfiStartupSuccess) {
             x = AdrenoHfiInvalid;
