@@ -69,7 +69,7 @@ if args.target in ("ios", "macos"):
             shutil.copytree(source / "include/openssl", stage / "include/openssl")
             shutil.copyfile(source / lib.name, stage / lib.name)
             stage.rename(crypto)
-    subprocess.run(["lipo", "-verify_arch", "arm64e", lib], check=True)
+    subprocess.run([\"lipo\", lib, \"-verify_arch\", \"arm64e\"], check=True)
     flags.append("-I" + str(crypto / "include"))
     link.append("-L" + str(crypto))
     crypto_sha = hashlib.sha256(lib.read_bytes()).hexdigest()
