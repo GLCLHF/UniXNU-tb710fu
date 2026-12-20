@@ -736,8 +736,8 @@ void adspThread(void *, wait_result_t) {
     stage(StSurveyed);
     if (mode < 2 || !start()) return;
     unsigned alsMode = 0;
-    if (!PE_parse_boot_argn("tb710fu-als", &alsMode, sizeof alsMode) || !alsMode) {
-        /* Register legacy IPCRTR QRTR ALS probe only when Tb710fuSensors (tb710fu-als=1) is inactive. */
+    if (PE_parse_boot_argn("tb710fu-als", &alsMode, sizeof alsMode) && alsMode == 2u) {
+        /* Legacy IPCRTR QRTR ALS probe only when explicitly requested via tb710fu-als=2. */
         (void)tb710fu_adsp_trigger_als(1);
     }
     if (!startGlink()) return;

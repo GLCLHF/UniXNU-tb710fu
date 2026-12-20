@@ -728,24 +728,55 @@ int set_panel_level_locked(uint32_t level)
     return 0;
 }
 
+static uint32_t isqrt32(uint32_t n)
+{
+    uint32_t x = n, y = (x + 1u) >> 1;
+    while (y < x) { x = y; y = (x + n / x) >> 1; }
+    return x;
+}
+
+/* Map CoreBrightness linear nits level (1..4080) to SY7758 12-bit PWM with a
+ * strictly monotonic perceptual floor-lifted taper (36..4080): eliminates the
+ * bottom dead-zone and makes 0..100% slider feel uniform like a MacBook. */
+static uint32_t shape_native_backlight_level(uint32_t linearLevel)
+{
+    if (linearLevel == 0u) return 0u;
+    if (linearLevel >= TB710FU_SY7758_MAX_LEVEL) return TB710FU_SY7758_MAX_LEVEL;
+    constexpr uint32_t kMinLit = 36u;
+    constexpr uint32_t kMax = TB710FU_SY7758_MAX_LEVEL;
+    const uint32_t root = isqrt32(linearLevel * kMax);
+    const uint32_t blended = (45u * linearLevel + 55u * root + 50u) / 100u;
+    uint32_t out = kMinLit + ((kMax - kMinLit) * blended + (kMax / 2u)) / kMax;
+    if (out < kMinLit) out = kMinLit;
+    if (out > kMax) out = kMax;
+    return out;
+}
+
 void apply_native_brightness(thread_call_param_t, thread_call_param_t)
 {
     IOLock *lock = ensure_bl_lock();
     if (!lock) return;
     IOLockLock(lock);
-    uint64_t request = __atomic_load_n(&gBlNativeRequest, __ATOMIC_ACQUIRE);
-    const uint32_t level = static_cast<uint32_t>(request);
-    if (level) {
-        if (set_panel_level_locked(level) == 0) {
+    for (unsigned iter = 0; iter < 8u; ++iter) {
+        uint64_t request = __atomic_load_n(&gBlNativeRequest, __ATOMIC_ACQUIRE);
+        const uint32_t rawLevel = static_cast<uint32_t>(request);
+        if (!rawLevel) break;
+        const uint32_t level = shape_native_backlight_level(rawLevel);
+        int rc = set_panel_level_locked(level);
+        if (rc != 0) {
+            IODelay(2000);
+            rc = set_panel_level_locked(level);
+        }
+        if (rc == 0) {
             record_manual_trim_locked(level);
             __atomic_add_fetch(&gBlNativeSets, 1u, __ATOMIC_RELAXED);
         } else {
-            // A failed attempt only clears its own target so a repeated
-            // request can try again without discarding a newer submission.
             const uint64_t cleared = request & ~uint64_t(UINT32_MAX);
             __atomic_compare_exchange_n(&gBlNativeRequest, &request, cleared, false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            break;
         }
+        if (__atomic_load_n(&gBlNativeRequest, __ATOMIC_ACQUIRE) == request) break;
     }
     IOLockUnlock(lock);
 }
@@ -782,6 +813,7 @@ extern "C" void tb710fu_backlight_init(void)
     IOLockUnlock(lock);
 }
 
+extern "C" void tb710fu_display_vblank_pause(bool pause) __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_panel_off = 0u;
 
 extern "C" bool tb710fu_backlight_power(bool on)
@@ -818,6 +850,7 @@ extern "C" bool tb710fu_backlight_power(bool on)
     if (gBlLastResult == 0) {
         __atomic_store_n(&gBlPanelOff, on ? 0u : 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&native_legacy_panel_off, on ? 0u : 1u, __ATOMIC_RELEASE);
+        if (tb710fu_display_vblank_pause) tb710fu_display_vblank_pause(!on);
         if (on) {
             ++gBlWakes;
             gAutoJumpNext = true;

@@ -1624,6 +1624,20 @@ static void tb710fu_vblank_switch_quiet(bool quiet)
     }
 }
 
+extern "C" void tb710fu_display_vblank_pause(bool pause)
+{
+    if (!gVblankRegistered || gVblankFailed) return;
+    if (pause) {
+        tb710fu_vblank_switch_quiet(true);
+        vblankSetLocked(false);
+    } else {
+        vblankSetLocked(true);
+        tb710fu_vblank_switch_quiet(false);
+    }
+}
+
+
+
 /* Subscribe to the display subsystem's vblank. Idempotent, and safe to call before the panel is
  * scanning: the interrupt stays quiet until the DPU raises it. */
 extern "C" bool native_legacy_vblank_start(void)

@@ -44,7 +44,7 @@ static io_connect_t gConnect = 0;
 static Tb710fuAudioSharedHeader *gShared = NULL;
 static uint8_t *gChunksBase = NULL;
 static UInt32 gIoUsers = 0;
-static Float32 gVolumeScalar = 0.85f;
+static Float32 gVolumeScalar = 0.55f;
 static Float32 gInVolumeScalar = 0.85f;
 static UInt32 gMuted = 0;
 static Float64 gHostTicksPerFrame = 0.0;
@@ -208,6 +208,13 @@ static int connectService(void)
     }
     gShared = hdr;
     gChunksBase = (uint8_t *)hdr + TB710FU_AUDIO_SHARED_HEADER;
+    {
+        int32_t initDb = (int32_t)lrintf(scalarToDb(gVolumeScalar));
+        uint64_t varg[1] = {(uint64_t)(int64_t)initDb};
+        uint64_t marg[1] = {(uint64_t)gMuted};
+        (void)IOConnectCallScalarMethod(gConnect, kTb710fuAudioSetVolume, varg, 1, NULL, NULL);
+        (void)IOConnectCallScalarMethod(gConnect, kTb710fuAudioSetMute, marg, 1, NULL, NULL);
+    }
     return 0;
 }
 
@@ -218,19 +225,28 @@ static int callScalar1(uint32_t selector, uint64_t arg)
     return IOConnectCallScalarMethod(gConnect, selector, in, 1, NULL, NULL) == kIOReturnSuccess;
 }
 
+#define kVolMinDb (-54.0f)
+
+/* Smooth perceptual speaker taper matching Apple built-in speakers (-54 dB .. 0 dB):
+ * uniform loudness across the entire 0..100% slider with zero bottom dead-zone.
+ * Exact inverse pair (scalarToDb <-> dbToScalar) so CoreAudio never fights or jumps. */
 static Float32 scalarToDb(Float32 s)
 {
-    if (s <= 0.0001f) return -96.0f;
+    if (s <= 0.001f) return -96.0f;
     if (s >= 1.0f) return 0.0f;
-    Float32 db = 40.0f * log10f(s);
-    return db < -96.0f ? -96.0f : db;
+    /* Piecewise-smooth perceptual curve: gentle slope at low end, fine steps in middle/top */
+    Float32 db = kVolMinDb * (1.0f - powf(s, 0.55f));
+    return db < kVolMinDb ? kVolMinDb : db;
 }
 
 static Float32 dbToScalar(Float32 db)
 {
-    if (db <= -96.0f) return 0.0f;
+    if (db <= kVolMinDb) return 0.0f;
     if (db >= 0.0f) return 1.0f;
-    return powf(10.0f, db / 40.0f);
+    Float32 t = 1.0f - (db / kVolMinDb);
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    return powf(t, 1.0f / 0.55f);
 }
 
 /* ---- COM / AudioServerPlugInDriverInterface ---- */
@@ -762,7 +778,7 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
             pthread_mutex_lock(&gLock); *(Float32 *)outData = scalarToDb((obj == kObjInVolume) ? gInVolumeScalar : gVolumeScalar); pthread_mutex_unlock(&gLock);
             *outSize = sizeof(Float32); return kAudioHardwareNoError;
         case kAudioLevelControlPropertyDecibelRange: {
-            AudioValueRange r = {-96.0, 0.0};
+            AudioValueRange r = {(Float64)kVolMinDb, 0.0};
             *(AudioValueRange *)outData = r; *outSize = sizeof(AudioValueRange); return kAudioHardwareNoError;
         }
         case kAudioLevelControlPropertyConvertScalarToDecibels:
@@ -849,14 +865,29 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
             int32_t db = (int32_t)lrintf(scalarToDb(gVolumeScalar));
             callScalar1(kTb710fuAudioSetVolume, (uint64_t)(int64_t)db);
         }
+        AudioServerPlugInHostRef host = gHost;
         pthread_mutex_unlock(&gLock);
+        if (host && host->PropertiesChanged) {
+            AudioObjectPropertyAddress changed[2] = {
+                {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+                {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+            };
+            host->PropertiesChanged(host, obj, 2, changed);
+        }
         return kAudioHardwareNoError;
     }
     if (obj == kObjMute && addr->mSelector == kAudioBooleanControlPropertyValue && inSize == sizeof(UInt32)) {
         pthread_mutex_lock(&gLock);
         gMuted = (*(const UInt32 *)inData) ? 1u : 0u;
         callScalar1(kTb710fuAudioSetMute, gMuted);
+        AudioServerPlugInHostRef host = gHost;
         pthread_mutex_unlock(&gLock);
+        if (host && host->PropertiesChanged) {
+            AudioObjectPropertyAddress changed[1] = {
+                {kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+            };
+            host->PropertiesChanged(host, kObjMute, 1, changed);
+        }
         return kAudioHardwareNoError;
     }
     if (obj == kObjInDataSource && addr->mSelector == kAudioSelectorControlPropertyCurrentItem && inSize == sizeof(UInt32)) {
@@ -882,6 +913,8 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 
         gCapActive = 0;
         gCapFrames = 0;
         micDspReset();
+        callScalar1(kTb710fuAudioSetVolume, (uint64_t)(int64_t)(int32_t)lrintf(scalarToDb(gVolumeScalar)));
+        callScalar1(kTb710fuAudioSetMute, gMuted);
         callScalar1(kTb710fuAudioStart, 1);
     }
     gIoUsers++;

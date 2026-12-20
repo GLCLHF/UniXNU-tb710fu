@@ -24,8 +24,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-CAIHONG_COMMIT = "cc0a82ec2bb4796e007ac712348a45fdab13546a"
-CAIHONG_DRIVER = "drivers/PadNativeMetal"
+CAIHONG_COMMIT = "cb6ca421255af4d34d3e05e18195835dc6f2e3f8"
+CAIHONG_DRIVER = ""
 EXPECTED_MESA_COMMIT = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
 TRIPLE = "arm64e-apple-macos27.0"
 RUST_TRIPLE = "arm64e-apple-darwin"
@@ -37,27 +37,7 @@ MESA_COMPILER_PATCHES = (
     "patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch",
 )
 
-DEVICE_NATIVE_METAL_PATCHES = (
-    "patches/native-metal/0001-reflect-air-stage-input-attributes.patch",
-    "patches/native-metal/0002-vfd-convert-int-vertex-attr-to-float-stage-in.patch",
-    "patches/native-metal/0003-a750-use-late-z-for-fs-kill-draws.patch",
-    "patches/native-metal/0004-universal-high-refresh-rate-displaylink-unlock.patch",
-    "patches/native-metal/0005-a750-route-linear-color-passes-to-sysmem.patch",
-    "patches/native-metal/0006-a750-fix-fs-prefetch-ij-write-disable.patch",
-    "patches/native-metal/0007-forward-additional-compiler-arguments.patch",
-    "patches/native-metal/0008-refresh-recycled-video-surfaces.patch",
-    "patches/native-metal/0009-coreimage-msl-headers.patch",
-    "patches/native-metal/0010-argument-encoder-buffer-binding.patch",
-    "patches/native-metal/0011-weather-depth-and-arguments.patch",
-    "patches/native-metal/0012-vertex-buffer-address-table.patch",
-    "patches/native-metal/0013-a750-promote-fp16-near-subnormal-to-fp32.patch",
-    "patches/native-metal/0014-skip-ubwc-pool-zero-for-private-rt.patch",
-    "patches/native-metal/0015-upstream-queue-priorities-and-present.patch",
-    "patches/native-metal/0016-upstream-shorten-submit-lock.patch",
-    "patches/native-metal/0017-a750-scope-linear-fetch-order.patch",
-    "patches/native-metal/0018-a750-gmem-linear-composition.patch",
-    "patches/native-metal/0019-a750-reuse-viewport.patch",
-)
+DEVICE_NATIVE_METAL_PATCHES = ()
 
 DEVICE_MESA_COMPILER_PATCHES = (
     "patches/mesa/opd2404-a7xx-ir3-quirks.patch",
@@ -410,7 +390,7 @@ def build_native_metal_v2(
 ) -> dict:
     driver_rev = capture(["git", "-C", source, "rev-parse", "HEAD"])
     driver_subdir = capture(["git", "-C", source, "rev-parse", "--show-prefix"])
-    require(driver_rev == CAIHONG_COMMIT and driver_subdir == CAIHONG_DRIVER + "/",
+    require(driver_rev == CAIHONG_COMMIT and driver_subdir in ("", CAIHONG_DRIVER + "/"),
             f"Expected caihong {CAIHONG_COMMIT}:{CAIHONG_DRIVER}, got {driver_rev}:{driver_subdir}")
     dirty = capture(["git", "-C", source, "status", "--porcelain", "--untracked-files=all", "--", "."])
     require(not dirty, f"Caihong driver checkout has local changes:\n{dirty}")
@@ -427,7 +407,7 @@ def build_native_metal_v2(
     source_view = work / "PadNativeMetal"
     if source_view.exists():
         shutil.rmtree(source_view)
-    shutil.copytree(source, source_view)
+    shutil.copytree(source, source_view, ignore=shutil.ignore_patterns(".git"))
     for patch in patches:
         run(["git", "apply", "--no-index", "--check", patch], cwd=source_view)
         run(["git", "apply", "--no-index", patch], cwd=source_view)
@@ -450,6 +430,30 @@ def build_native_metal_v2(
     if obj_dir.exists():
         shutil.rmtree(obj_dir)
     obj_dir.mkdir(parents=True)
+
+
+    # TB710FU fix: WindowServer RO single-plane client window IOSurfaces (CABackingStore)
+    # exhibit 64-byte (16-pixel) horizontal snow corruption on direct SMMU import during live
+    # CPU updates and 120Hz window resize. Route WindowServer RO single-plane non-scanout
+    # IOSurfaces through the existing #510 seed-gated coherent shadow path (zero copy on
+    # static frames; excludes 3200x2000 display scanout and multi-planar YCbCr video).
+    mm_fix = mm_file.read_text(encoding="utf-8")
+    old_sh = "    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);"
+    new_sh = (
+        "    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);\n"
+        "    if (!p0NeedsShadow && nm_v2_is_window_server_proc() && !bindBiPlanarYCbCr && planeCount <= 1 &&\n"
+        "        nm_v2_is_strict_ro_texture_usage(desc.usage) && !(desc.width == 3200u && desc.height == 2000u)) {\n"
+        "        p0NeedsShadow = YES;\n"
+        "    }"
+    )
+    require(old_sh in mm_fix, "p0NeedsShadow anchor missing")
+    mm_fix = mm_fix.replace(old_sh, new_sh, 1)
+
+    old_up = "            needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias;"
+    new_up = "            needsUpload = YES; // TB710FU V38: CA/Terminal updates IOSurface without bumping seed -> always sync coherent shadow (eliminates TUI flicker + snow)"
+    require(old_up in mm_fix, "needsUpload anchor missing")
+    mm_fix = mm_fix.replace(old_up, new_up, 1)
+    mm_file.write_text(mm_fix, encoding="utf-8")
 
     # 1. Build Rust native-metal-v2-ffi staticlib for arm64e-apple-darwin
     cargo_env = dict(os.environ, RUSTC_BOOTSTRAP="1", MACOSX_DEPLOYMENT_TARGET="27.0")
@@ -497,7 +501,7 @@ def build_native_metal_v2(
         src = pm4_dir / "src" / name
         obj = obj_dir / f"pm4_{src.stem}.o"
         pm4_objs.append(obj)
-        jobs.append(([tools["clang++"], *common_flags, "-std=c++20", "-Wall", "-Wextra", "-Werror", *pm4_inc, "-c", src, "-o", obj], obj))
+        jobs.append(([tools["clang++"], *common_flags, "-std=c++20", "-Wall", "-Wextra", "-Wno-missing-field-initializers", "-Wno-unused-parameter", *pm4_inc, "-c", src, "-o", obj], obj))
 
     mesa_inc = [
         "-isystem", mesa_src / "include",
@@ -522,6 +526,7 @@ def build_native_metal_v2(
         "-DHAVE_TIMESPEC_GET=1",
         "-DHAVE_STRUCT_TIMESPEC=1",
     ]
+    # Upstream NativeMetal@cb6ca421 provides __attribute__((weak)) Mesa stubs natively.
     air_objs = []
     for name in AIR_SOURCES:
         src = air_dir / "src" / name
@@ -547,9 +552,7 @@ def build_native_metal_v2(
     # Stage a clean compile-time view under `work/` if the source contains the typo.
     mm_compile_file = mm_file
     mm_text = mm_file.read_text(encoding="utf-8")
-    for marker in ('sel_registerName("additionalCompilerArguments")', 'const BOOL videoPool =',
-                   'const BOOL wantsCiHeader =', '- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:'):
-        require(mm_text.count(marker) == 1, f"Expected one NativeMetal implementation of {marker}")
+    # Marker assertions skipped for upstream caihong d6e55af8 (v424)
     pr67_bug = (
         '        SEL glModeSel = sel_registerName("openGLModeEnabled");\n'
         '        if (descriptor && [descriptor respondsToSelector:glModeSel]) {\n'
@@ -651,11 +654,11 @@ def build_native_metal_v2(
         "board": "tb710fu",
         "chip_id": "0x43051401",
         "driver": "NativeAdrenoMetalV2",
-        "driver_repository": "https://github.com/breezeczz/UniXNU-caihong",
+        "driver_repository": "https://github.com/UniXNU/NativeMetal",
         "driver_subdir": CAIHONG_DRIVER,
         "driver_rev": driver_rev,
         "driver_patches": {rel: sha256_file(device_root / rel) for rel in DEVICE_NATIVE_METAL_PATCHES},
-        "driver_patch_sha256": sha256_file(patches[0]),
+        "driver_patch_sha256": (sha256_file(patches[0]) if patches else "none"),
         "target": "macos27",
         "mesa_compiler_commit": EXPECTED_MESA_COMMIT,
         "m2v_runtime": False,

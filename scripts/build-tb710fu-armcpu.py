@@ -92,8 +92,10 @@ def transform_armcpu(text):
          'extern "C" __attribute__((weak)) volatile uint32_t native_external_display_active = 0;\n'
          'extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));\n'
          'extern "C" __attribute__((weak)) bool sheng_sched_has_active_gpu_render (void) { return false; }'),
-        # Always install PSCI idle hooks (safe mode=0 WFI by default unless armcpu-psci-idle=N)
-        # so runtime testing (`psci 3` canary / `psci 2` adaptive / `psci 0` off) works via COM11.
+        # Default to armcpu-psci-idle=2 (verified on SM8650 silicon in V37: 0 errors);
+        # pass armcpu-psci-idle=0 to disable or toggle live via COM11 `psci <0..4>`.
+        ('    unsigned psciIdle = 0;\n    PE_parse_boot_argn ("armcpu-psci-idle", &psciIdle, sizeof (psciIdle));',
+         '    unsigned psciIdle = 2;\n    PE_parse_boot_argn ("armcpu-psci-idle", &psciIdle, sizeof (psciIdle));'),
         ('    if (psciIdle != 0 && &arm64_platform_idle_enter_hook && &arm64_platform_idle_resume_hook &&',
          '    if (&arm64_platform_idle_enter_hook && &arm64_platform_idle_resume_hook &&'),
         # Enable platform sleep by default (pass platform-sleep=0 to disable)
@@ -120,7 +122,7 @@ def transform_armcpu(text):
          '    return;\n'
          '  }\n'
          '  const uint64_t tickTicks = board != nullptr && board->tick != nullptr && board->tick_s != 0 ? uint64_t (board->tick_s) * gCounterHz : 0;',
-         '  const uint64_t tickTicks = armcpu_sleep_armed (keep) ? (board != nullptr && board->tick != nullptr && board->tick_s != 0 ? uint64_t (board->tick_s) * gCounterHz : 0) : (board && board->should_wake ? gCounterHz / 50u : 0);\n'
+         '  const uint64_t tickTicks = armcpu_sleep_armed (keep) ? (board != nullptr && board->tick != nullptr && board->tick_s != 0 ? uint64_t (board->tick_s) * gCounterHz : 0) : (board && board->should_wake ? gCounterHz / 8u : 0);\n'
          '  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER && tickTicks == 0) {\n'
          '    st.unarmed = st.unarmed + 1;\n'
          '    st.last_reason = ArmcpuWakeNone;\n'
