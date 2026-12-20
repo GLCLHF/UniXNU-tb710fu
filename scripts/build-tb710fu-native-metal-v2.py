@@ -431,6 +431,30 @@ def build_native_metal_v2(
         shutil.rmtree(obj_dir)
     obj_dir.mkdir(parents=True)
 
+
+    # TB710FU fix: WindowServer RO single-plane client window IOSurfaces (CABackingStore)
+    # exhibit 64-byte (16-pixel) horizontal snow corruption on direct SMMU import during live
+    # CPU updates and 120Hz window resize. Route WindowServer RO single-plane non-scanout
+    # IOSurfaces through the existing #510 seed-gated coherent shadow path (zero copy on
+    # static frames; excludes 3200x2000 display scanout and multi-planar YCbCr video).
+    mm_fix = mm_file.read_text(encoding="utf-8")
+    old_sh = "    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);"
+    new_sh = (
+        "    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);\n"
+        "    if (!p0NeedsShadow && nm_v2_is_window_server_proc() && !bindBiPlanarYCbCr && planeCount <= 1 &&\n"
+        "        nm_v2_is_strict_ro_texture_usage(desc.usage) && !(desc.width == 3200u && desc.height == 2000u)) {\n"
+        "        p0NeedsShadow = YES;\n"
+        "    }"
+    )
+    require(old_sh in mm_fix, "p0NeedsShadow anchor missing")
+    mm_fix = mm_fix.replace(old_sh, new_sh, 1)
+
+    old_up = "            needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias;"
+    new_up = "            needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || (curSeed == 0u) || hasDirectAlias;"
+    require(old_up in mm_fix, "needsUpload anchor missing")
+    mm_fix = mm_fix.replace(old_up, new_up, 1)
+    mm_file.write_text(mm_fix, encoding="utf-8")
+
     # 1. Build Rust native-metal-v2-ffi staticlib for arm64e-apple-darwin
     cargo_env = dict(os.environ, RUSTC_BOOTSTRAP="1", MACOSX_DEPLOYMENT_TARGET="27.0")
     cargo_target = work / "cargo-target"
