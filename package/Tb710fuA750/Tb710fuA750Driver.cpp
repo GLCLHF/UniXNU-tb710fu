@@ -38,6 +38,7 @@
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoMemory.h"
 #include "NativeAdrenoPwrup.h"
+#include "Tb710fuA750Ifpc.h"
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoSha256.h"
 #include "NativeAdrenoSubmit.h"
@@ -45,6 +46,7 @@
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
@@ -474,6 +476,193 @@ bool hfiHealthy()
            !hfiCoreRead32(REG_GMU_AO_HOST_INTERRUPT_STATUS, ao) && !(ao & SHENG_GMU_AO_FATAL_MASK) &&
            !hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, cm3) && !(cm3 & SHENG_GMU_CM3_FATAL_MASK);
 }
+// ---- Adreno 750 GMU Inter-Frame Power Collapse (IFPC) runtime ----
+// Enabled by default (override with gpu-ifpc=0 boot-arg). Lets GMU power-gate
+// the entire GX rail during idle frames (~0.5-0.9 W savings + lower temps).
+struct A750IfpcState {
+    IOLock *lock = nullptr;
+    volatile uint32_t active = 0u;
+    sheng_gpu_ifpc_keepalive_t ka{};
+    bool wanted = false;
+    bool enabled = false;
+    bool paused = false;
+    uint32_t gxStatus = 0u;
+    uint32_t gxOffSamples = 0u;
+    uint32_t gxOnSamples = 0u;
+    uint32_t fencedWrites = 0u;
+    uint32_t fencedRetries = 0u;
+    uint32_t fencedFails = 0u;
+    uint32_t pauseCnt = 0u;
+    uint32_t resumeCnt = 0u;
+    uint32_t irqBlocked = 0u;
+};
+A750IfpcState gIfpc;
+
+int ifpcReadGmu(void *, uint32_t reg, uint32_t *val)
+{
+    uint32_t v = 0;
+    const int rc = hfiCoreRead32(reg, v);
+    if (val) *val = v;
+    return rc;
+}
+
+int ifpcWriteGmu(void *, uint32_t reg, uint32_t val)
+{
+    return hfiCoreWrite32(reg, val);
+}
+
+int ifpcRawGpuRead(void *, uint32_t reg, uint32_t *val)
+{
+    return cpRead32(&gGmuDevice.io, reg, val);
+}
+
+int ifpcRawGpuWrite(void *, uint32_t reg, uint32_t val)
+{
+    return cpWrite32(&gGmuDevice.io, reg, val);
+}
+
+void ifpcBarrier(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
+void ifpcDelayUs(void *, uint32_t us) { IODelay(us); }
+
+const sheng_gpu_ifpc_ops kA750IfpcOps{
+    ifpcRawGpuRead, ifpcRawGpuWrite, ifpcReadGmu, ifpcBarrier, ifpcDelayUs
+};
+
+bool a750SetOobGpuSet()
+{
+    if (hfiCoreWrite32(REG_GMU_HOST2GMU_INTR_SET, SHENG_GMU_OOB_GPU_SET_REQ)) return false;
+    bool acked = false;
+    for (unsigned poll = 0; poll < 2000u; ++poll) {
+        uint32_t info = 0;
+        if (!hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, info) && (info & SHENG_GMU_OOB_GPU_SET_ACK)) {
+            acked = true;
+            break;
+        }
+        IODelay(10);
+    }
+    (void)hfiCoreWrite32(REG_GMU_GMU2HOST_INTR_CLR, SHENG_GMU_OOB_GPU_SET_ACK);
+    return acked;
+}
+
+void a750ClearOobGpuSet()
+{
+    (void)hfiCoreWrite32(REG_GMU_HOST2GMU_INTR_SET, SHENG_GMU_OOB_GPU_SET_CLR);
+}
+
+bool a750CanSleep()
+{
+    return ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0;
+}
+
+uint32_t a750IrqDisable(void *) { return ml_set_interrupts_enabled(FALSE) ? 1u : 0u; }
+void a750IrqRestore(void *, uint32_t st) { (void)ml_set_interrupts_enabled(st != 0u ? TRUE : FALSE); }
+
+int a750OobAcquire(void *, int *didSetOob)
+{
+    if (didSetOob) *didSetOob = 0;
+    if (!a750CanSleep() || !gIfpc.lock) return -1;
+    IOLockLock(gIfpc.lock);
+    if (!gIfpc.enabled || gIfpc.paused || __atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) == 0u) {
+        return 0;
+    }
+    if (!a750SetOobGpuSet()) {
+        IOLockUnlock(gIfpc.lock);
+        return -2;
+    }
+    if (didSetOob) *didSetOob = 1;
+    return 0;
+}
+
+void a750OobRelease(void *, int didSetOob)
+{
+    if (didSetOob) a750ClearOobGpuSet();
+    if (gIfpc.lock) IOLockUnlock(gIfpc.lock);
+}
+
+int a750KeepaliveAcquire()
+{
+    const sheng_gpu_ifpc_guard_ops ops{&kA750IfpcOps, ifpcWriteGmu, a750IrqDisable, a750IrqRestore, nullptr, nullptr};
+    return sheng_gpu_ifpc_keepalive_acquire(&ops, nullptr, &gIfpc.ka);
+}
+
+int a750KeepaliveRelease()
+{
+    const sheng_gpu_ifpc_guard_ops ops{&kA750IfpcOps, ifpcWriteGmu, a750IrqDisable, a750IrqRestore, nullptr, nullptr};
+    return sheng_gpu_ifpc_keepalive_release(&ops, nullptr, &gIfpc.ka);
+}
+
+void a750KeepaliveClearIfIdle()
+{
+    const sheng_gpu_ifpc_guard_ops ops{&kA750IfpcOps, ifpcWriteGmu, a750IrqDisable, a750IrqRestore, nullptr, nullptr};
+    (void)sheng_gpu_ifpc_keepalive_clear_if_idle(&ops, nullptr, &gIfpc.ka);
+}
+
+void a750IfpcPauseForLoad()
+{
+    if (!gIfpc.lock) return;
+    IOLockLock(gIfpc.lock);
+    if (gIfpc.enabled && !gIfpc.paused) {
+        if (a750SetOobGpuSet()) {
+            (void)sheng_gpu_ifpc_irq_poll_fence(&kA750IfpcOps, nullptr);
+            (void)hfiCoreWrite32(SHENG_GMU_REG_AHB_FENCE_STATUS_CLR, 0x7u);
+            ifpcBarrier(nullptr);
+            if (sheng_gpu_ifpc_gx_ready(&kA750IfpcOps, nullptr) == 0) {
+                __atomic_store_n(&gIfpc.active, 0u, __ATOMIC_RELEASE);
+                gIfpc.paused = true;
+                ++gIfpc.pauseCnt;
+            } else {
+                a750ClearOobGpuSet();
+            }
+        }
+    }
+    IOLockUnlock(gIfpc.lock);
+}
+
+void a750IfpcResumeFromLoad()
+{
+    if (!gIfpc.lock) return;
+    IOLockLock(gIfpc.lock);
+    if (gIfpc.enabled && gIfpc.paused) {
+        a750KeepaliveClearIfIdle();
+        (void)hfiCoreWrite32(SHENG_GMU_REG_AHB_FENCE_STATUS_CLR, 0x7u);
+        (void)hfiCoreWrite32(SHENG_GMU_REG_AO_AHB_FENCE_CTRL, 0u);
+        ifpcBarrier(nullptr);
+        __atomic_store_n(&gIfpc.active, 1u, __ATOMIC_RELEASE);
+        a750ClearOobGpuSet();
+        gIfpc.paused = false;
+        ++gIfpc.resumeCnt;
+    }
+    IOLockUnlock(gIfpc.lock);
+}
+
+int ifpcRingRead32(void *cookie, uint32_t reg, uint32_t *value)
+{
+    if (__atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) == 0u) {
+        return cpRead32(cookie, reg, value);
+    }
+    const sheng_gpu_ifpc_guard_ops ops{&kA750IfpcOps, ifpcWriteGmu, a750IrqDisable, a750IrqRestore,
+                                       a750OobAcquire, a750OobRelease};
+    return sheng_gpu_ifpc_fenced_read(&ops, nullptr, &gIfpc.ka, reg, value);
+}
+
+int ifpcRingWrite32(void *cookie, uint32_t reg, uint32_t value)
+{
+    if (__atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) == 0u) {
+        return cpWrite32(cookie, reg, value);
+    }
+    if (reg == TB_CP_CP_RB_WPTR) {
+        uint32_t retries = 0u;
+        const int rc = sheng_gpu_ifpc_fenced_write(&kA750IfpcOps, nullptr, reg, value, 1u, &retries);
+        ++gIfpc.fencedWrites;
+        if (retries) gIfpc.fencedRetries += retries;
+        if (rc != 0) ++gIfpc.fencedFails;
+        return rc != 0 ? 1 : 0;
+    }
+    const sheng_gpu_ifpc_guard_ops ops{&kA750IfpcOps, ifpcWriteGmu, a750IrqDisable, a750IrqRestore,
+                                       a750OobAcquire, a750OobRelease};
+    return sheng_gpu_ifpc_fenced_reg_write(&ops, nullptr, &gIfpc.ka, reg, value);
+}
+
 
 const NativeAdrenoRingClock kRingClock{
     nullptr,
@@ -957,8 +1146,12 @@ int stageGmuFirmwareAndHfi()
         memcpy(dbCopy + off, &v, 4u);
     }
     dbMap->release();
+    unsigned ifpcArg = 1u;
+    PE_parse_boot_argn("gpu-ifpc", &ifpcArg, sizeof(ifpcArg));
+    gIfpc.wanted = (ifpcArg != 0u);
     ShengGmuVoteInputs votes{};
     votes.chip_id = SHENG_GMU_CHIP_ID;
+    votes.enable_ifpc = gIfpc.wanted ? 1u : 0u;
     const ShengGmuDbStatus dbSt = ShengGmuCommandDbInputs(dbCopy, SHENG_GMU_COMMAND_DB_BYTES, 1u, &votes);
     AdrenoHfiStartupConfig hfiCfg{};
     const AdrenoHfiStartupStatus buildSt = (dbSt == ShengGmuDbSuccess)
@@ -1363,15 +1556,23 @@ IOReturn initializeCp(bool restarting, uint32_t completed, uint32_t *outRbbm = n
 
     if (const IOReturn cg = enableCpClockGating()) return cg;
 
-    uint32_t pwrupVals[NATIVE_ADRENO_A740_PWRUP_COUNT] = {};
-    for (unsigned i = 0; i < NATIVE_ADRENO_A740_PWRUP_COUNT; ++i) {
-        if (rd(NativeAdrenoA740PwrupRegs[i], pwrupVals[i])) return kIOReturnIOError;
-    }
     size_t written = 0;
-    const NativeAdrenoPwrupCounts counts{0u, static_cast<uint32_t>(NATIVE_ADRENO_A740_PWRUP_COUNT), 0u};
-    IOReturn kr = NativeAdrenoPwrupList::pack(
-        counts, nullptr, nullptr, NativeAdrenoA740PwrupRegs, pwrupVals, nullptr,
-        static_cast<uint8_t *>(gGpuKernelCpu[3]), kGpuKernelExtents[3].bytes, &written);
+    IOReturn kr = kIOReturnSuccess;
+    if (gIfpc.wanted) {
+        const int prc = sheng_gpu_ifpc_build_pwrup(
+            ifpcRawGpuRead, ifpcRawGpuWrite, nullptr,
+            static_cast<uint8_t *>(gGpuKernelCpu[3]), kGpuKernelExtents[3].bytes, &written);
+        kr = (prc == 0) ? kIOReturnSuccess : kIOReturnIOError;
+    } else {
+        uint32_t pwrupVals[NATIVE_ADRENO_A740_PWRUP_COUNT] = {};
+        for (unsigned i = 0; i < NATIVE_ADRENO_A740_PWRUP_COUNT; ++i) {
+            if (rd(NativeAdrenoA740PwrupRegs[i], pwrupVals[i])) return kIOReturnIOError;
+        }
+        const NativeAdrenoPwrupCounts counts{0u, static_cast<uint32_t>(NATIVE_ADRENO_A740_PWRUP_COUNT), 0u};
+        kr = NativeAdrenoPwrupList::pack(
+            counts, nullptr, nullptr, NativeAdrenoA740PwrupRegs, pwrupVals, nullptr,
+            static_cast<uint8_t *>(gGpuKernelCpu[3]), kGpuKernelExtents[3].bytes, &written);
+    }
     if (kr != kIOReturnSuccess) return kr;
 
     if (wr(TB_CP_CP_APRIV_CNTL, 0x6fu) || wr(TB_CP_CP_BV_APRIV_CNTL, 0x0fu) ||
@@ -1379,7 +1580,7 @@ IOReturn initializeCp(bool restarting, uint32_t completed, uint32_t *outRbbm = n
         return kIOReturnIOError;
 
     const NativeAdrenoRingIo ringIo{
-        &io, cpWrite32, cpRead32,
+        &io, ifpcRingWrite32, ifpcRingRead32,
         [](void *c) { return static_cast<const ShengGmuIo *>(c)->barrier(static_cast<const ShengGmuIo *>(c)->cookie); },
         nullptr, nullptr,
     };
@@ -1655,8 +1856,21 @@ done:
 void gpuInterruptHandler(void *cookie)
 {
     static uint32_t sForeignIrq = 0;
+    const bool ifpc = (__atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) != 0u);
+    if (ifpc) {
+        if (a750KeepaliveAcquire() != 0) {
+            ++gIfpc.irqBlocked;
+            return;
+        }
+        if (sheng_gpu_ifpc_gx_live_ready(&kA750IfpcOps, nullptr) != 0) {
+            (void)a750KeepaliveRelease();
+            ++gIfpc.irqBlocked;
+            return;
+        }
+    }
     uint32_t raw = 0;
     if (cpRead32(cookie, TB_CP_RBBM_INT_0_STATUS, &raw) || raw == UINT32_MAX) {
+        if (ifpc) (void)a750KeepaliveRelease();
         (void)armcpu_spi_mask(kGpuIrqSpi, true);
         return;
     }
@@ -1667,6 +1881,7 @@ void gpuInterruptHandler(void *cookie)
             (void)cpWrite32(cookie, TB_CP_RBBM_INT_CLEAR_CMD, raw);
             (void)io.barrier(io.cookie);
         }
+        if (ifpc) (void)a750KeepaliveRelease();
         if (++sForeignIrq == 1u || sForeignIrq == 64u) {
             printf("TB710FU A750: unexpected GPU IRQ #%u raw=%08x\n", sForeignIrq, raw);
         }
@@ -1677,9 +1892,11 @@ void gpuInterruptHandler(void *cookie)
     }
     sForeignIrq = 0;
     if (cpWrite32(cookie, TB_CP_RBBM_INT_CLEAR_CMD, st) || io.barrier(io.cookie)) {
+        if (ifpc) (void)a750KeepaliveRelease();
         (void)armcpu_spi_mask(kGpuIrqSpi, true);
         return;
     }
+    if (ifpc) (void)a750KeepaliveRelease();
     native_adreno_gpu_interrupt(st);
     if (st & (1u << 20)) {
         if (__atomic_load_n(&gGpuIdleWaiters, __ATOMIC_ACQUIRE)) {
@@ -1693,6 +1910,11 @@ IOReturn gpuRestartHandler(void *, NativeAdrenoRing *ring, uint32_t completed)
 {
     if (ring != &gCpRing || !hfiHealthy() || __atomic_load_n(&gSmmuGlobalFault, __ATOMIC_ACQUIRE))
         return kIOReturnNotReady;
+    if (gIfpc.wanted || gIfpc.enabled) {
+        // Never soft-reset GX underneath live GMU+IFPC (triggers SM8650 hard reset).
+        printf("TB710FU A750: restart blocked (live GMU IFPC active)\n");
+        return kIOReturnUnsupported;
+    }
     auto &io = gGmuDevice.io;
     auto *ctx = NativeAdrenoGpuContextObject();
     uint32_t rb = 0;
@@ -1804,6 +2026,14 @@ void dcvsWorker(void *, wait_result_t)
         }
         uint32_t ticks = 0;
         if (!hfiHealthy() || hfiCoreRead32(kBusyLo, ticks)) break;
+        if (gIfpc.enabled) {
+            uint32_t gxSt = 3u;
+            if (!hfiCoreRead32(SHENG_GMU_REG_GX_STATUS, gxSt)) {
+                gIfpc.gxStatus = gxSt;
+                if (gxSt & SHENG_GMU_GX_OFF_MASK) ++gIfpc.gxOffSamples;
+                else ++gIfpc.gxOnSamples;
+            }
+        }
         const uint64_t now = mach_absolute_time();
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(now - prevTime, &ns);
@@ -1930,6 +2160,14 @@ void dcvsWorker(void *, wait_result_t)
             level = target;
             downshiftNs = 0;
         }
+        if (gIfpc.enabled) {
+            const bool wantPause = sheng_gpu_ifpc_should_pause(
+                level, 1u, pct * 10u, (pct >= 25u) ? 1 : 0, screenOn ? 0 : 1,
+                (level <= 1u && fenceAgeNs >= 200000000ull) ? fenceAgeNs : 0ull,
+                gIfpc.paused ? 1 : 0) != 0;
+            if (wantPause && !gIfpc.paused) a750IfpcPauseForLoad();
+            else if (!wantPause && gIfpc.paused) a750IfpcResumeFromLoad();
+        }
     }
     if (hfiHealthy() && level > 1u) (void)sendDcvsVote(1u);
     native_gpu_dcvs[0] = 0u;
@@ -1980,7 +2218,7 @@ IOReturn stagePublishGraphics()
     IOReturn kr = gSubmit.attach(vm, &gCpRing);
     if (kr != kIOReturnSuccess) { accel->release(); return kr; }
 
-    const NativeAdrenoTimeIo timerIo{&io, cpRead32};
+    const NativeAdrenoTimeIo timerIo{&io, ifpcRingRead32};
     const IOReturn timerKr = gTimer.attach(&timerIo, NativeAdrenoTimeCp);
     if (timerKr == kIOReturnSuccess) gCpRing.setTimeline(true);
 
@@ -2023,6 +2261,20 @@ IOReturn stagePublishGraphics()
     accel->registerService();
     gAccelerator = accel;
     __atomic_store_n(&gGpuIrqReady, 1u, __ATOMIC_RELEASE);
+
+    if (gIfpc.wanted) {
+        if (!gIfpc.lock) gIfpc.lock = IOLockAlloc();
+        a750KeepaliveClearIfIdle();
+        (void)hfiCoreWrite32(SHENG_GMU_REG_AHB_FENCE_STATUS_CLR, 0x7u);
+        (void)hfiCoreWrite32(SHENG_GMU_REG_AO_AHB_FENCE_CTRL, 0u);
+        ifpcBarrier(nullptr);
+        __atomic_store_n(&gIfpc.active, 1u, __ATOMIC_RELEASE);
+        gIfpc.enabled = true;
+        gIfpc.paused = false;
+        a750ClearOobGpuSet();
+        printf("TB710FU A750: GMU IFPC armed (pwrup=%u+%u+%u regs, OOB_GPU_SET released)\n",
+               SHENG_A740_IFPC_REG_COUNT, SHENG_A740_PWRUP_REG_COUNT, SHENG_A740_DYN_REG_COUNT);
+    }
 
     unsigned dcvs = 1u;
     PE_parse_boot_argn("gpu-dcvs", &dcvs, sizeof(dcvs));
@@ -2197,11 +2449,20 @@ extern "C" void tb710fu_a750_report(void)
            native_gpu_dcvs[1] < (sizeof(kTbGpuMHz) / sizeof(kTbGpuMHz[0])) ? kTbGpuMHz[native_gpu_dcvs[1]] : 0u,
            gDcvsPeakMHz, gDcvsBusy, gDcvsTempDeciC / 10,
            gDcvsTempDeciC >= 0 ? (gDcvsTempDeciC % 10) : ((-gDcvsTempDeciC) % 10), gDcvsBcl);
+    printf("TB710FU A750: ifpc want=%u en=%u act=%u paused=%u gx=0x%x off=%u on=%u fw=%u/%u/%u pr=%u/%u irqblk=%u\n",
+           gIfpc.wanted ? 1u : 0u, gIfpc.enabled ? 1u : 0u,
+           __atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE), gIfpc.paused ? 1u : 0u,
+           gIfpc.gxStatus, gIfpc.gxOffSamples, gIfpc.gxOnSamples,
+           gIfpc.fencedWrites, gIfpc.fencedRetries, gIfpc.fencedFails,
+           gIfpc.pauseCnt, gIfpc.resumeCnt, gIfpc.irqBlocked);
 }
 
 extern "C" void tb710fu_a750_sleep_quiesce(void)
 {
     if (hfiHealthy() && native_gpu_dcvs[1] > 1u) {
         (void)sendDcvsVote(1u);
+    }
+    if (gIfpc.enabled && gIfpc.paused) {
+        a750IfpcResumeFromLoad();
     }
 }

@@ -728,28 +728,44 @@ int set_panel_level_locked(uint32_t level)
     return 0;
 }
 
-static uint32_t isqrt32(uint32_t n)
-{
-    uint32_t x = n, y = (x + 1u) >> 1;
-    while (y < x) { x = y; y = (x + n / x) >> 1; }
-    return x;
-}
-
-/* Map CoreBrightness linear nits level (1..4080) to SY7758 12-bit PWM with a
- * strictly monotonic perceptual floor-lifted taper (36..4080): eliminates the
- * bottom dead-zone and makes 0..100% slider feel uniform like a MacBook. */
+/* Map CoreBrightness linear-nits level (1..4080, corresponding to 0.12..500 nits)
+ * through a strictly monotonic perceptual curve onto SY7758 12-bit PWM (8..4080).
+ * Paired with the 17-entry CoreBrightness marketing table so EVERY position from
+ * 0% -> 25% -> 50% -> 100% produces a distinct, uniform visual brightness change. */
 static uint32_t shape_native_backlight_level(uint32_t linearLevel)
 {
     if (linearLevel == 0u) return 0u;
     if (linearLevel >= TB710FU_SY7758_MAX_LEVEL) return TB710FU_SY7758_MAX_LEVEL;
-    constexpr uint32_t kMinLit = 36u;
-    constexpr uint32_t kMax = TB710FU_SY7758_MAX_LEVEL;
-    const uint32_t root = isqrt32(linearLevel * kMax);
-    const uint32_t blended = (45u * linearLevel + 55u * root + 50u) / 100u;
-    uint32_t out = kMinLit + ((kMax - kMinLit) * blended + (kMax / 2u)) / kMax;
-    if (out < kMinLit) out = kMinLit;
-    if (out > kMax) out = kMax;
-    return out;
+    static const struct { uint16_t inL; uint16_t outL; } kCurve[] = {
+        {    1u,    8u }, /*   0.12 nits */
+        {   11u,   12u }, /*   1.35 nits (bar  0 /   0%) */
+        {   16u,   38u }, /*   1.96 nits (bar  1 /   6%) */
+        {   23u,   82u }, /*   2.83 nits (bar  2 /  12.5%) */
+        {   33u,  148u }, /*   4.10 nits (bar  3 /  19%) */
+        {   48u,  240u }, /*   5.94 nits (bar  4 /  25%) */
+        {   70u,  360u }, /*   8.58 nits (bar  5 /  31%) */
+        {  101u,  505u }, /*  12.43 nits (bar  6 /  37.5%) */
+        {  147u,  685u }, /*  18.00 nits (bar  7 /  44%) */
+        {  213u,  910u }, /*  26.07 nits (bar  8 /  50%) */
+        {  308u, 1185u }, /*  37.64 nits (bar  9 /  56%) */
+        {  445u, 1500u }, /*  54.51 nits (bar 10 /  62.5%) */
+        {  644u, 1850u }, /*  78.94 nits (bar 11 /  69%) */
+        {  930u, 2240u }, /* 113.99 nits (bar 12 /  75%) */
+        { 1348u, 2665u }, /* 165.09 nits (bar 13 /  81%) */
+        { 1951u, 3115u }, /* 239.10 nits (bar 14 /  87.5%) */
+        { 2824u, 3590u }, /* 345.23 nits (bar 15 /  94%) */
+        { 4080u, 4080u }, /* 500.00 nits (bar 16 / 100%) */
+    };
+    constexpr unsigned kN = sizeof(kCurve) / sizeof(kCurve[0]);
+    if (linearLevel <= kCurve[0].inL) return kCurve[0].outL;
+    for (unsigned i = 1u; i < kN; ++i) {
+        if (linearLevel <= kCurve[i].inL) {
+            const uint32_t x0 = kCurve[i - 1u].inL, x1 = kCurve[i].inL;
+            const uint32_t y0 = kCurve[i - 1u].outL, y1 = kCurve[i].outL;
+            return y0 + ((y1 - y0) * (linearLevel - x0) + (x1 - x0) / 2u) / (x1 - x0);
+        }
+    }
+    return TB710FU_SY7758_MAX_LEVEL;
 }
 
 void apply_native_brightness(thread_call_param_t, thread_call_param_t)
