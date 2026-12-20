@@ -2543,7 +2543,7 @@ extern "C" void tb710fu_gop_dump_cmd(const char *arg, void (*emit)(const char *,
         uintptr_t a = rowPtr & ~uintptr_t(63u);
         const uintptr_t e = rowPtr + bytes;
         for (; a < e; a += 64u) {
-            __asm__ volatile("dc ivac, %0" :: "r"(a) : "memory");
+            __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");
