@@ -39,13 +39,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check out pinned caihong GPU driver
+      - name: Check out pinned NativeMetal V2 driver (PR #84 + #85 UBWC 0x1F)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: breezeczz/UniXNU-caihong
-          ref: cc0a82ec2bb4796e007ac712348a45fdab13546a
-          path: .work/caihong
-          sparse-checkout: drivers/PadNativeMetal
+          repository: UniXNU/NativeMetal
+          ref: cb6ca421255af4d34d3e05e18195835dc6f2e3f8
+          path: .work/NativeMetal
           persist-credentials: false
 
       - name: Check out pinned UniXNU framework
@@ -85,7 +84,7 @@ jobs:
         run: |
           set -euo pipefail
           args=(
-            --source .work/caihong/drivers/PadNativeMetal
+            --source .work/NativeMetal
             --framework .work/UniXNU
             --mesa-src .work/mesa-src
             --mesa-build .work/mesa-compiler-macos27
