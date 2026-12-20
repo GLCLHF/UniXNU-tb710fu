@@ -1551,7 +1551,7 @@ int sendCtrlRequest(unsigned op)
          * driver_sheng.c:135-138, staying well under ath12k's single-WMI-scan channel cap). */
         uint8_t wildcard[33] = {};
         static const uint32_t freqs[] = {
-            2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+            2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5260, 5320,
             5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825
         };
         if (nw_control_put(&b, NW_CONTROL_ATTR_SCAN_SSIDS, wildcard, sizeof(wildcard)) ||

@@ -730,24 +730,54 @@ int set_panel_level_locked(uint32_t level)
     return 0;
 }
 
+static uint32_t shape_native_backlight_level(uint32_t linearLevel)
+{
+    if (linearLevel == 0u) return 0u;
+    if (linearLevel >= TB710FU_SY7758_MAX_LEVEL) return TB710FU_SY7758_MAX_LEVEL;
+    static const struct { uint16_t inL; uint16_t outL; } kCurve[] = {
+        {    1u,    8u }, {   11u,   12u }, {   16u,   38u }, {   23u,   82u },
+        {   33u,  148u }, {   48u,  240u }, {   70u,  360u }, {  101u,  505u },
+        {  147u,  685u }, {  213u,  910u }, {  308u, 1185u }, {  445u, 1500u },
+        {  644u, 1850u }, {  930u, 2240u }, { 1348u, 2665u }, { 1951u, 3115u },
+        { 2824u, 3590u }, { 4080u, 4080u },
+    };
+    constexpr unsigned kN = sizeof(kCurve) / sizeof(kCurve[0]);
+    if (linearLevel <= kCurve[0].inL) return kCurve[0].outL;
+    for (unsigned i = 1u; i < kN; ++i) {
+        if (linearLevel <= kCurve[i].inL) {
+            const uint32_t x0 = kCurve[i - 1u].inL, x1 = kCurve[i].inL;
+            const uint32_t y0 = kCurve[i - 1u].outL, y1 = kCurve[i].outL;
+            return y0 + ((y1 - y0) * (linearLevel - x0) + (x1 - x0) / 2u) / (x1 - x0);
+        }
+    }
+    return TB710FU_SY7758_MAX_LEVEL;
+}
+
 void apply_native_brightness(thread_call_param_t, thread_call_param_t)
 {
     IOLock *lock = ensure_bl_lock();
     if (!lock) return;
     IOLockLock(lock);
-    uint64_t request = __atomic_load_n(&gBlNativeRequest, __ATOMIC_ACQUIRE);
-    const uint32_t level = static_cast<uint32_t>(request);
-    if (level) {
-        if (set_panel_level_locked(level) == 0) {
+    for (unsigned iter = 0; iter < 8u; ++iter) {
+        uint64_t request = __atomic_load_n(&gBlNativeRequest, __ATOMIC_ACQUIRE);
+        const uint32_t rawLevel = static_cast<uint32_t>(request);
+        if (!rawLevel) break;
+        const uint32_t level = shape_native_backlight_level(rawLevel);
+        int rc = set_panel_level_locked(level);
+        if (rc != 0) {
+            IODelay(2000);
+            rc = set_panel_level_locked(level);
+        }
+        if (rc == 0) {
             record_manual_trim_locked(level);
             __atomic_add_fetch(&gBlNativeSets, 1u, __ATOMIC_RELAXED);
         } else {
-            // A failed attempt only clears its own target so a repeated
-            // request can try again without discarding a newer submission.
             const uint64_t cleared = request & ~uint64_t(UINT32_MAX);
             __atomic_compare_exchange_n(&gBlNativeRequest, &request, cleared, false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            break;
         }
+        if (__atomic_load_n(&gBlNativeRequest, __ATOMIC_ACQUIRE) == request) break;
     }
     IOLockUnlock(lock);
 }
@@ -784,6 +814,9 @@ extern "C" void tb710fu_backlight_init(void)
     IOLockUnlock(lock);
 }
 
+extern "C" void tb710fu_display_vblank_pause(bool pause) __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_panel_off = 0u;
+
 extern "C" bool tb710fu_backlight_power(bool on)
 {
     IOLock *lock = ensure_bl_lock();
@@ -817,6 +850,8 @@ extern "C" bool tb710fu_backlight_power(bool on)
     gBlLastResult = run_backlight_op(on ? kOpPowerOn : kOpPowerOff, 0u);
     if (gBlLastResult == 0) {
         __atomic_store_n(&gBlPanelOff, on ? 0u : 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&native_legacy_panel_off, on ? 0u : 1u, __ATOMIC_RELEASE);
+        if (tb710fu_display_vblank_pause) tb710fu_display_vblank_pause(!on);
         if (on) {
             ++gBlWakes;
             gAutoJumpNext = true;
@@ -854,6 +889,7 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     if (gBlLastResult == 0) {
         ++gBlSets;
         __atomic_store_n(&gBlPanelOff, level == 0u ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&native_legacy_panel_off, level == 0u ? 1u : 0u, __ATOMIC_RELEASE);
     }
     const int rc = gBlLastResult;
     IOLockUnlock(lock);

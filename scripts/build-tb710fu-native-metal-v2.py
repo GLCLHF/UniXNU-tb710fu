@@ -443,6 +443,24 @@ def build_native_metal_v2(
     rust_manifest = source / "Cargo.toml"
     pac_c = objc_dir / "RustPacBoundary.c"
     mm_file = objc_dir / "NativeAdrenoMetalV2.mm"
+    # TB710FU V42: route all non-3200x2000 single-plane IOSurfaces (incl u=0x5 PowerPoint/Terminal)
+    # through coherent shadow BO with unconditional upload (fixes PPT corruption, snow & TUI flicker).
+    mm_text = mm_file.read_text(encoding="utf-8")
+    _s_old = "    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);"
+    _s_new = (
+        "    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);\n"
+        "    if (!p0NeedsShadow && !bindBiPlanarYCbCr && planeCount <= 1 &&\n"
+        "        !(desc.width == 3200u && desc.height == 2000u)) {\n"
+        "        p0NeedsShadow = YES;\n"
+        "    }"
+    )
+    require(_s_old in mm_text, "Missing p0NeedsShadow anchor in NativeAdrenoMetalV2.mm")
+    mm_text = mm_text.replace(_s_old, _s_new, 1)
+    _u_old = "            needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias;"
+    _u_new = "            needsUpload = YES; // TB710FU V42: CA/Terminal/PPT update IOSurface without bumping seed"
+    require(_u_old in mm_text, "Missing needsUpload anchor in NativeAdrenoMetalV2.mm")
+    mm_text = mm_text.replace(_u_old, _u_new, 1)
+    mm_file.write_text(mm_text, encoding="utf-8")
     for req in (rust_manifest, schema_inc, pac_c, mm_file):
         require(req.exists(), f"Missing NativeMetal input: {req}")
 

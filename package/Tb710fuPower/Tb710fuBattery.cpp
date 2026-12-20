@@ -57,7 +57,7 @@ extern "C" {volatile int32_t native_battery_stats[16];}
 extern "C" {volatile int32_t native_battery_raw[10];}
 
 namespace {
-constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560;
+constexpr uint32_t kRequestMs = 2000, kRefreshMs = 15000, kSlowEvery = 10, kRing = 16, kMessage = 560;
 constexpr char kChannel[] = "PMIC_RTR_ADSP_APPS";
 static_assert(kMessage >= QCOM_UCSI_MAX_MESSAGE, "GLINK intents must hold UCSI 2.x");
 
@@ -249,6 +249,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (s.external_known) {
             setExternalConnected(s.external);
             setExternalChargeCapable(s.external);
+            flag("AppleRawExternalConnected", s.external);
         }
         if (s.external_known && s.status_known) setIsCharging(s.charging);
         setAtCriticalLevel(s.critical);
@@ -273,6 +274,33 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (s.full_mah > 0) {number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah);}
         if (s.design_mah > 0) number("DesignCapacity", s.design_mah);
         if (s.ctrl_limit_ua > 0) number("ChargeControlLimit", s.ctrl_limit_ua / 1000);
+        if (OSDictionary *bdata = OSDictionary::withCapacity(6)) {
+            const auto putNum = [&](const char *k, int64_t v) {
+                OSNumber *n = OSNumber::withNumber((unsigned long long)v, 32);
+                if (n) { bdata->setObject(k, n); n->release(); }
+            };
+            if (s.design_mah > 0) putNum("DesignCapacity", s.design_mah);
+            if (s.full_mah > 0) { putNum("NominalChargeCapacity", s.full_mah); putNum("FullChargeCapacity", s.full_mah); }
+            putNum("CycleCount", s.cycles > 0 ? s.cycles : 0);
+            putNum("StateOfCharge", s.percent);
+            const OSSymbol *key = OSSymbol::withCString("BatteryData");
+            if (key) setPSProperty(key, bdata);
+            OSSafeReleaseNULL(key);
+            bdata->release();
+        }
+        if (OSDictionary *cdata = OSDictionary::withCapacity(3)) {
+            const auto putNum = [&](const char *k, uint32_t v) {
+                OSNumber *n = OSNumber::withNumber((unsigned long long)v, 32);
+                if (n) { cdata->setObject(k, n); n->release(); }
+            };
+            putNum("IsCharging", s.charging ? 1u : 0u);
+            putNum("NotChargingReason", (!s.external || s.charging) ? 0u : 0x1u);
+            putNum("SlowChargingReason", 0u);
+            const OSSymbol *key = OSSymbol::withCString("ChargerData");
+            if (key) setPSProperty(key, cdata);
+            OSSafeReleaseNULL(key);
+            cdata->release();
+        }
         OSDictionary *adapter = OSDictionary::withCapacity(5);
         if (adapter) {
             // The same family mapping sheng verified: the USB family's error space, 0xe0004000 + n.
@@ -434,8 +462,9 @@ class Tb710fuBattery : public IOPMPowerSource {
 public:
     bool startBattery() {
         tb710fu_battmgr_init(&bm);
-        uint32_t ma = 0;
-        if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
+        uint32_t ma = 1500;
+        (void)PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma);
+        bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
         sdpLimit = bm.sdp_limit_ua;
         uint32_t enableUcsi = 1;
         PE_parse_boot_argn("tb710fu-ucsi", &enableUcsi, sizeof enableUcsi);
@@ -510,6 +539,8 @@ extern "C" void tb710fu_battery_report(void)
     } else {
         printf("TB710FU power: USB input sample unavailable\n");
     }
+    printf("TB710FU batt-raw: pct=%d cap=%d full=%d des=%d valid=%08x\n",
+           s.percent, native_battery_raw[0], s.full_mah, s.design_mah, sample.valid);
 }
 
 extern "C" void tb710fu_battery_start(void)

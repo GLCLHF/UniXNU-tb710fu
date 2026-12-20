@@ -268,16 +268,18 @@ static inline bool pogo_uart_init_hw(struct tb710fu_pogo_state *st)
     wr32(st->se7, TB710FU_GENI_S_IRQ_CLEAR, TB710FU_GENI_S_CMD_DONE | TB710FU_GENI_S_CMD_ABORT_DONE);
     wr32(st->se7, TB710FU_GENI_FORCE_DEFAULT, TB710FU_GENI_FORCE_DEFAULT_BIT);
 
-    /* FIFO mode, 8-bit 4-bytes/word packing, 921600 8N1 (14.7456 MHz / (16 * 1)) */
+    wr32(st->se7, 0x0028u, rd32(st->se7, 0x0028u) | 0x7fu);
+    wr32(st->se7, 0x0910u, rd32(st->se7, 0x0910u) | 0x0fu);
     wr32(st->se7, TB710FU_GENI_DMA_MODE_EN, 0u);
-    wr32(st->se7, TB710FU_GENI_TX_PACKING_CFG0, 0x000F8206u); /* 4x 8-bit LSB-first */
-    wr32(st->se7, TB710FU_GENI_TX_PACKING_CFG1, 0u);
-    wr32(st->se7, TB710FU_GENI_RX_PACKING_CFG0, 0x000F8206u);
-    wr32(st->se7, TB710FU_GENI_RX_PACKING_CFG1, 0u);
+    wr32(st->se7, TB710FU_GENI_TX_PACKING_CFG0, 0x0004380Eu);
+    wr32(st->se7, TB710FU_GENI_TX_PACKING_CFG1, 0x000C3E0Eu);
+    wr32(st->se7, TB710FU_GENI_RX_PACKING_CFG0, 0x0004380Eu);
+    wr32(st->se7, TB710FU_GENI_RX_PACKING_CFG1, 0x000C3E0Eu);
     wr32(st->se7, TB710FU_GENI_CLK_SEL, 0u);
     wr32(st->se7, TB710FU_GENI_SER_M_CLK_CFG, (1u << 4) | 1u);
     wr32(st->se7, TB710FU_GENI_SER_S_CLK_CFG, (1u << 4) | 1u);
     wr32(st->se7, TB710FU_GENI_UART_LOOPBACK_CFG, 0u);
+    wr32(st->se7, TB710FU_GENI_UART_IO_MACRO_CTRL, 0x431Cu);
     wr32(st->se7, TB710FU_GENI_UART_TX_TRANS_CFG, TB710FU_GENI_UART_CTS_MASK);
     wr32(st->se7, TB710FU_GENI_UART_TX_PARITY_CFG, 0u);
     wr32(st->se7, TB710FU_GENI_UART_RX_TRANS_CFG, 0u);
@@ -290,7 +292,7 @@ static inline bool pogo_uart_init_hw(struct tb710fu_pogo_state *st)
     wr32(st->se7, TB710FU_GENI_RX_RFR_WATERMARK, 14u);
     wr32(st->se7, TB710FU_GENI_UART_MANUAL_RFR,
          TB710FU_GENI_UART_MANUAL_RFR_EN | TB710FU_GENI_UART_RFR_READY);
-    wr32(st->se7, TB710FU_GENI_S_CMD0, TB710FU_GENI_UART_START_READ);
+    wr32(st->se7, TB710FU_GENI_S_CMD0, TB710FU_GENI_UART_START_READ | 1u);
     st->uartReady = true;
     TB710FU_LOG("pogo: SE7 UART 921600 ready (fwRev=0x%08x)\n", fwRev);
     return true;

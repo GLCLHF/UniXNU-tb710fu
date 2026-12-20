@@ -253,6 +253,7 @@ extern "C" void native_legacy_blank_power(bool off);
 extern "C" IOReturn native_legacy_parent_swap_submit(void *,IOMFBSwapRec *,IOUserClient *,uint32_t *);
 extern "C" bool native_legacy_publish_brightness(IOService *);
 extern "C" void tb710fu_backlight_submit_native(uint64_t);
+extern "C" void tb710fu_gop_note_direct(IOMemoryDescriptor *, uint64_t, uint64_t);
 extern "C" void native_legacy_parent_free(void *);
 extern "C" bool native_legacy_parent_start(void *,IOService *);
 extern "C" void native_legacy_parent_stop(void *,IOService *);
@@ -2526,7 +2527,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '                tbEnsureDirectCoherent(slot,planeOffset,planeBytes);\n'
          '                noteScanTaken(request,directSlots[slot].memory);\n'
          '                native_legacy_swap_stage(1);\n'
-         '                flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3]);directBoot=false;\n'
+         '                flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3]);directBoot=false;tb710fu_gop_note_direct(directSlots[slot].memory,planeOffset,sourceStride);\n'
          '                tbCommitPendingSwap(request);\n'),
         ('        if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {\n',
          '        if(!gpuBypass && !isScaled && !rotFlags && !isSubDest && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {\n'),

@@ -220,19 +220,24 @@ static int callScalar1(uint32_t selector, uint64_t arg)
     return IOConnectCallScalarMethod(gConnect, selector, in, 1, NULL, NULL) == kIOReturnSuccess;
 }
 
+#define kVolMinDb (-54.0f)
+
 static Float32 scalarToDb(Float32 s)
 {
-    if (s <= 0.0001f) return -96.0f;
+    if (s <= 0.001f) return -96.0f;
     if (s >= 1.0f) return 0.0f;
-    Float32 db = 40.0f * log10f(s);
-    return db < -96.0f ? -96.0f : db;
+    Float32 db = kVolMinDb * (1.0f - powf(s, 0.55f));
+    return db < kVolMinDb ? kVolMinDb : db;
 }
 
 static Float32 dbToScalar(Float32 db)
 {
-    if (db <= -96.0f) return 0.0f;
+    if (db <= kVolMinDb) return 0.0f;
     if (db >= 0.0f) return 1.0f;
-    return powf(10.0f, db / 40.0f);
+    Float32 t = 1.0f - (db / kVolMinDb);
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    return powf(t, 1.0f / 0.55f);
 }
 
 #define kOutputStateKey CFSTR(kDeviceUID ".output.v1")
@@ -844,7 +849,7 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
             pthread_mutex_lock(&gLock); *(Float32 *)outData = scalarToDb((obj == kObjInVolume) ? gInVolumeScalar : gVolumeScalar); pthread_mutex_unlock(&gLock);
             *outSize = sizeof(Float32); return kAudioHardwareNoError;
         case kAudioLevelControlPropertyDecibelRange: {
-            AudioValueRange r = {-96.0, 0.0};
+            AudioValueRange r = {(Float64)kVolMinDb, 0.0};
             *(AudioValueRange *)outData = r; *outSize = sizeof(AudioValueRange); return kAudioHardwareNoError;
         }
         case kAudioLevelControlPropertyConvertScalarToDecibels:
@@ -945,7 +950,22 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
      * state in that case and apply it when StartIO establishes the connection. */
     int applied = !gShared || applyOutputStateLocked();
     if (!applied) gMuted = 1;
+    AudioServerPlugInHostRef host = gHost;
     pthread_mutex_unlock(&gLock);
+    if (host && host->PropertiesChanged) {
+        if (obj == kObjVolume) {
+            AudioObjectPropertyAddress ch[2] = {
+                {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+                {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+            };
+            host->PropertiesChanged(host, kObjVolume, 2, ch);
+        } else if (obj == kObjMute) {
+            AudioObjectPropertyAddress ch[1] = {
+                {kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+            };
+            host->PropertiesChanged(host, kObjMute, 1, ch);
+        }
+    }
     OSStatus saved = saveOutputState();
     return applied ? saved : kAudioHardwareUnspecifiedError;
 }

@@ -627,8 +627,25 @@ extern "C" bool native_legacy_publish_brightness(IOService *display)
     const unsigned level = tb710fu_backlight_level_for_percent(static_cast<unsigned>(percent));
     const unsigned ceiling = TB710FU_BACKLIGHT_MAX_NITS * 1000u;
     const unsigned initial = tb710fu_backlight_milli_nits_for_level(level, TB710FU_BACKLIGHT_MAX_NITS);
+    static const int32_t kMarketingTable[17] = {
+        0x00015ae1, 0x0001f646, 0x0002d53f, 0x00041a5e,
+        0x0005f127, 0x0008947b, 0x000c6d50, 0x0011ff3b,
+        0x001a10e5, 0x0025a2d1, 0x0036824e, 0x004ef1aa,
+        0x0071fcee, 0x00a516c9, 0x00ef18d5, 0x01593ba6,
+        static_cast<int32_t>(TB710FU_BACKLIGHT_MAX_NITS << 16),
+    };
+    if (OSData *tbl = OSData::withBytes(kMarketingTable, sizeof(kMarketingTable))) {
+        display->setProperty("backlight-marketing-table", tbl);
+        tbl->release();
+    }
+    if (OSData *lmax = OSData::withBytes(&kMarketingTable[16], sizeof(kMarketingTable[16]))) {
+        display->setProperty("LmaxProduct", lmax);
+        lmax->release();
+    }
+    if (OSNumber *lmin = OSNumber::withNumber(2u, 32)) { display->setProperty("LminProduct", lmin); lmin->release(); }
+    if (OSNumber *lmid = OSNumber::withNumber(114u, 32)) { display->setProperty("LmidProduct", lmid); lmid->release(); }
     const bool ok = add_brightness_range(parameters, "brightness", 1u, TB710FU_SY7758_MAX_LEVEL, level) &&
-                    add_brightness_range(parameters, "BrightnessMilliNits", 1u, ceiling, initial) &&
+                    add_brightness_range(parameters, "BrightnessMilliNits", 1355u, ceiling, initial < 1355u ? 1355u : initial) &&
                     display->setProperty("IODisplayParameters", parameters) &&
                     display->setProperty("external", false) &&
                     display->setProperty("backlight-control", true);
@@ -1624,6 +1641,18 @@ static void tb710fu_vblank_switch_quiet(bool quiet)
     }
 }
 
+extern "C" void tb710fu_display_vblank_pause(bool pause)
+{
+    if (!gVblankRegistered || gVblankFailed) return;
+    if (pause) {
+        tb710fu_vblank_switch_quiet(true);
+        vblankSetLocked(false);
+    } else {
+        vblankSetLocked(true);
+        tb710fu_vblank_switch_quiet(false);
+    }
+}
+
 /* Subscribe to the display subsystem's vblank. Idempotent, and safe to call before the panel is
  * scanning: the interrupt stays quiet until the DPU raises it. */
 extern "C" bool native_legacy_vblank_start(void)
@@ -2430,3 +2459,97 @@ extern "C" void native_adreno_display_fence_wait(void)
 {
 }
 #endif /* !XNU_TB710FU_A750 */
+
+namespace {
+IOMemoryDescriptor *volatile gLastDirectMem = nullptr;
+volatile uint64_t gLastDirectOff = 0;
+volatile uint64_t gLastDirectStride = 0;
+volatile uint64_t gLastDirectSeq = 0;
+bool parseU32(const char *&p, uint32_t &out) {
+    while (*p == ' ') ++p;
+    if (*p < '0' || *p > '9') return false;
+    uint32_t v = 0;
+    while (*p >= '0' && *p <= '9') v = v * 10u + uint32_t(*p++ - '0');
+    out = v; return true;
+}
+}
+extern "C" void tb710fu_gop_note_direct(IOMemoryDescriptor *mem, uint64_t off, uint64_t stride) {
+    __atomic_store_n(&gLastDirectMem, mem, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLastDirectOff, off, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLastDirectStride, stride, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gLastDirectSeq, 1u, __ATOMIC_RELEASE);
+}
+extern "C" void tb710fu_gop_dump_cmd(const char *arg, void (*emit)(const char *, size_t)) {
+    if (!emit) return;
+    auto send = [emit](const char *s) { emit(s, strlen(s)); };
+    char line[320];
+    IOMemoryDescriptor *mem = __atomic_load_n(&gLastDirectMem, __ATOMIC_ACQUIRE);
+    const uint64_t off = __atomic_load_n(&gLastDirectOff, __ATOMIC_ACQUIRE);
+    const uint64_t stride = __atomic_load_n(&gLastDirectStride, __ATOMIC_ACQUIRE);
+    const uint64_t seq = __atomic_load_n(&gLastDirectSeq, __ATOMIC_ACQUIRE);
+    if (!mem || stride < 12800u) {
+        snprintf(line, sizeof(line), "TB710FU DUMP error reason=no-direct-surface seq=%llu\n", (unsigned long long)seq);
+        send(line); return;
+    }
+    bool isRect = false;
+    const char *p = arg ? arg : "";
+    while (*p == ' ') ++p;
+    if (strncmp(p, "rect", 4) == 0 && (p[4] == ' ' || p[4] == '\0')) { isRect = true; p += 4; }
+    else if (strncmp(p, "stats", 5) == 0 && (p[5] == ' ' || p[5] == '\0')) { p += 5; }
+    uint32_t x0 = 0, y0 = 0, w = 3200, h = 2000;
+    if (parseU32(p, x0)) {
+        if (!parseU32(p, y0) || !parseU32(p, w) || !parseU32(p, h)) { send("TB710FU DUMP error reason=syntax\n"); return; }
+    }
+    if (x0 >= 3200u || y0 >= 2000u || w == 0u || h == 0u || x0 + w > 3200u || y0 + h > 2000u) { send("TB710FU DUMP error reason=bounds\n"); return; }
+    if (isRect && (w > 256u || h > 256u || uint64_t(w) * uint64_t(h) > 32768ull)) { send("TB710FU DUMP error reason=rect-too-large\n"); return; }
+    IOMemoryMap *map = mem->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
+    if (!map || !map->getVirtualAddress() || map->getLength() < off + uint64_t(y0 + h) * stride) { OSSafeReleaseNULL(map); send("TB710FU DUMP error reason=map-failed\n"); return; }
+    const uintptr_t base = static_cast<uintptr_t>(map->getVirtualAddress()) + static_cast<uintptr_t>(off);
+    for (uint32_t row = 0; row < h; ++row) {
+        const uintptr_t rowPtr = base + uintptr_t(y0 + row) * uintptr_t(stride) + uintptr_t(x0) * 4u;
+        uintptr_t a = rowPtr & ~uintptr_t(63u), e = rowPtr + size_t(w) * 4u;
+        for (; a < e; a += 64u) __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (!isRect) {
+        uint64_t blk = 0, near = 0, glow = 0, gmid = 0, brt = 0, col = 0;
+        for (uint32_t y = 0; y < h; ++y) {
+            const auto *px = reinterpret_cast<const uint32_t *>(base + uintptr_t(y0 + y) * uintptr_t(stride)) + x0;
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint32_t bgra = px[x];
+                const uint8_t b = bgra & 0xffu, g = (bgra >> 8) & 0xffu, r = (bgra >> 16) & 0xffu;
+                const uint8_t mx = (r > g ? (r > b ? r : b) : (g > b ? g : b));
+                const uint8_t mn = (r < g ? (r < b ? r : b) : (g < b ? g : b));
+                if (mx == 0u) ++blk; else if (mx <= 8u) ++near;
+                else if ((mx - mn) <= 12u && mx <= 140u) { if (mx <= 48u) ++glow; else ++gmid; }
+                else if (mx > 140u) ++brt; else ++col;
+            }
+        }
+        snprintf(line, sizeof(line), "TB710FU DUMP stats seq=%llu rect=%u,%u,%u,%u blk=%llu near=%llu glow=%llu gmid=%llu brt=%llu col=%llu\n",
+                 (unsigned long long)seq, x0, y0, w, h, (unsigned long long)blk, (unsigned long long)near,
+                 (unsigned long long)glow, (unsigned long long)gmid, (unsigned long long)brt, (unsigned long long)col);
+        send(line);
+    } else {
+        snprintf(line, sizeof(line), "TB710FU DUMP begin seq=%llu rect=%u,%u,%u,%u fmt=RGB24\n", (unsigned long long)seq, x0, y0, w, h);
+        send(line);
+        static const char kHex[] = "0123456789abcdef";
+        char rowBuf[64 * 6 + 32];
+        for (uint32_t y = 0; y < h; ++y) {
+            const auto *px = reinterpret_cast<const uint32_t *>(base + uintptr_t(y0 + y) * uintptr_t(stride)) + x0;
+            for (uint32_t xOff = 0; xOff < w; xOff += 48u) {
+                const uint32_t chunk = (w - xOff < 48u) ? (w - xOff) : 48u;
+                int n = snprintf(rowBuf, sizeof(rowBuf), "D %u %u ", y, xOff);
+                for (uint32_t k = 0; k < chunk; ++k) {
+                    const uint32_t bgra = px[xOff + k];
+                    const uint8_t r = (bgra >> 16) & 0xffu, g = (bgra >> 8) & 0xffu, b = bgra & 0xffu;
+                    rowBuf[n++] = kHex[r >> 4]; rowBuf[n++] = kHex[r & 15u];
+                    rowBuf[n++] = kHex[g >> 4]; rowBuf[n++] = kHex[g & 15u];
+                    rowBuf[n++] = kHex[b >> 4]; rowBuf[n++] = kHex[b & 15u];
+                }
+                rowBuf[n++] = '\n'; emit(rowBuf, size_t(n));
+            }
+        }
+        send("TB710FU DUMP end\n");
+    }
+    map->release();
+}

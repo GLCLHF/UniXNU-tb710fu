@@ -45,6 +45,8 @@ extern int tb710fu_panel_switch_hz(unsigned targetHz)
     __attribute__((weak_import));
 extern void tb710fu_gop_frame_command(const char *arg, void (*emit)(const char *, size_t))
     __attribute__((weak_import));
+extern void tb710fu_gop_dump_cmd(const char *arg, void (*emit)(const char *, size_t))
+    __attribute__((weak_import));
 /* Interactive shell verbs. They live in BootWatchdogPolicy.c, which is built
  * from a kern_exec.o.json record (BSD KPI, no IOKit). Keeping them weak means
  * CDC still links and enumerates if that archive is absent; the shell then
@@ -93,6 +95,10 @@ extern void tb710fu_adsp_report(void)
 extern void tb710fu_audio_report(void)
     __attribute__((weak_import));
 extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size)
+    __attribute__((weak_import));
+extern int armcpu_psci_idle_control(int set, int value)
+    __attribute__((weak_import));
+extern int armcpu_sleep_psci_control(int set, uint32_t value)
     __attribute__((weak_import));
 extern void tb710fu_wifi_cdc_command(const char *arg)
     __attribute__((weak_import));
@@ -408,6 +414,19 @@ static int cdc_power_rails(struct tb710fu_cdc_xnu *x)
              cdc_rpmh_issue(x, &layout, &voltage_address, &voltage, 1u, "rpmh-voltage") &&
              cdc_rpmh_issue(x, &layout, &enable_address, &enable, 1u, "rpmh-enable");
         if (ok) gReport.power_flags |= 1u << i;
+    }
+    if (ok) {
+        static const struct tb710fu_cdc_board_rail pogo_rails[2] = { {"ldob1", 1800}, {"ldob8", 3300} };
+        for (unsigned p = 0; p < 2u; ++p) {
+            struct tb710fu_cdc_rpmh_resource res;
+            if (tb710fu_cdc_cmd_db_find(db, TB710FU_USB_CMD_DB_BYTES, pogo_rails[p].resource, &res) == TB710FU_CDC_RPMH_OK) {
+                const uint32_t m_addr = res.address + 8u, v_addr = res.address, e_addr = res.address + 4u;
+                const uint32_t mode = 7u, volt = pogo_rails[p].millivolts, en = 1u;
+                (void)cdc_rpmh_issue(x, &layout, &m_addr, &mode, 1u, "pogo-mode");
+                (void)cdc_rpmh_issue(x, &layout, &v_addr, &volt, 1u, "pogo-volt");
+                (void)cdc_rpmh_issue(x, &layout, &e_addr, &en, 1u, "pogo-en");
+            }
+        }
     }
 
     // The TCSR USB2 reference is sourced from the board XO. Match Linux's
@@ -763,7 +782,7 @@ static unsigned cdc_verb(const char *verb)
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
         "help", "ls", "cat", "stat", "ioreg", "disp", "frame", "gpu",
         "bl", "input", "wifi", "type", "cpu", "tail", "power", "cores",
-        "threads", "iris"
+        "threads", "iris", "psci", "sleeppsci", "dump"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -1118,6 +1137,36 @@ static void cdc_exec_pending_cmd(void)
             if (tb710fu_iris33_report(iris_buf, sizeof(iris_buf)))
                 cdc_log("%s", iris_buf);
         }
+        return;
+    } else if (cmd == 24u) {
+        if (!armcpu_psci_idle_control) { cdc_log("TB710FU SHELL: psci unavailable\n"); return; }
+        if (gRxArg[0] != '\0') {
+            int val = gRxArg[0] - '0';
+            int rc = armcpu_psci_idle_control(1, val);
+            cdc_log("TB710FU SHELL: psci set=%d rc=%d cur=%d\n", val, rc, armcpu_psci_idle_control(0, 0));
+        } else {
+            cdc_log("TB710FU SHELL: psci cur=%d\n", armcpu_psci_idle_control(0, 0));
+        }
+        return;
+    } else if (cmd == 25u) {
+        if (!armcpu_sleep_psci_control) { cdc_log("TB710FU SHELL: sleeppsci unavailable\n"); return; }
+        if (gRxArg[0] != '\0') {
+            uint32_t val = 0u;
+            for (const char *p = gRxArg; *p; ++p) {
+                char c = *p; if (c == 'x' || c == 'X') continue; val <<= 4;
+                if (c >= '0' && c <= '9') val |= (uint32_t)(c - '0');
+                else if (c >= 'a' && c <= 'f') val |= (uint32_t)(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') val |= (uint32_t)(c - 'A' + 10);
+            }
+            int rc = armcpu_sleep_psci_control(1, val);
+            cdc_log("TB710FU SHELL: sleeppsci set=0x%x rc=%d cur=0x%x\n", val, rc, (unsigned)armcpu_sleep_psci_control(0, 0));
+        } else {
+            cdc_log("TB710FU SHELL: sleeppsci cur=0x%x\n", (unsigned)armcpu_sleep_psci_control(0, 0));
+        }
+        return;
+    } else if (cmd == 26u) {
+        if (tb710fu_gop_dump_cmd) tb710fu_gop_dump_cmd(gRxArg, tb710fu_cdc_log_tap_append);
+        else cdc_log("TB710FU SHELL: dump unavailable\n");
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
