@@ -531,10 +531,10 @@ __attribute__((constructor(101))) static void nm_v2_apply_diag_bootargs(void) {
     require(ctor_anchor in mm_txt_inject, "ctor anchor missing")
     mm_txt_inject = mm_txt_inject.replace(ctor_anchor, ctor_patch, 1)
 
-    # Hook 0x200: compressionType -> None
-    old_comp = "- (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }"
-    new_comp = "- (MTLTextureCompressionType)compressionType { return (gNmDiagMask.load(std::memory_order_relaxed) & 0x200UL) ? MTLTextureCompressionTypeNone : MTLTextureCompressionTypeLossless; }"
-    require(old_comp in mm_txt_inject, "compressionType anchor missing")
+    # Hook 0x200: allowGPUOptimizedContents -> NO + disable WS Apple3/Apple4
+    old_comp = "- (BOOL)allowGPUOptimizedContents { return YES; }"
+    new_comp = "- (BOOL)allowGPUOptimizedContents { return (gNmDiagMask.load(std::memory_order_relaxed) & 0x200UL) ? NO : YES; }"
+    require(old_comp in mm_txt_inject, "allowGPUOptimizedContents anchor missing")
     mm_txt_inject = mm_txt_inject.replace(old_comp, new_comp, 1)
 
     # Hook 0x400: disable Owned BO pool reuse
