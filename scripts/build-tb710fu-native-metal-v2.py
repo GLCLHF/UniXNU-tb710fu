@@ -470,13 +470,50 @@ def build_native_metal_v2(
 
     mm_txt_inject = mm_file.read_text(encoding="utf-8")
     ctor_anchor = "__attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {"
-    ctor_patch = """__attribute__((constructor(101))) static void nm_v2_apply_diag_bootargs(void) {
+    ctor_patch = """static std::atomic<unsigned long> gNmDiagMask{0};
+static std::atomic<uint32_t> gNmIosTraceLines{0};
+static void nm_v2_trace_iosurface(const char *tag, IOSurfaceRef surf, uint32_t fourcc,
+                                  NSUInteger w, NSUInteger h, size_t bpr, size_t allocSz,
+                                  size_t planeCnt, uint64_t planeOff, uint64_t mtlFmt,
+                                  uint64_t usage, uint32_t surfId, uint32_t seed,
+                                  BOOL shadow, BOOL wantRo) {
+    const unsigned long m = gNmDiagMask.load(std::memory_order_relaxed);
+    if ((m & 0x100UL) == 0UL || !nm_v2_is_window_server_proc()) return;
+    if (w < 300 || h < 200) return;
+    const uint32_t idx = gNmIosTraceLines.fetch_add(1u, std::memory_order_relaxed);
+    if (idx >= 300u) return;
+    const char *mode = (idx == 0u) ? "w" : "a";
+    FILE *fp = fopen("/private/var/tmp/NativeAdrenoMetal.cache/ios_trace.log", mode);
+    if (!fp) return;
+    char fcc[5] = { (char)((fourcc >> 24) & 0xff), (char)((fourcc >> 16) & 0xff),
+                    (char)((fourcc >> 8) & 0xff), (char)(fourcc & 0xff), 0 };
+    for (int k = 0; k < 4; ++k) if (fcc[k] < 32 || fcc[k] > 126) fcc[k] = '?';
+    char hexRow[140] = {};
+    if (surf && w != 3200 && IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+        const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
+        const size_t asz = IOSurfaceGetAllocSize(surf);
+        const size_t midOff = (h / 2u) * bpr;
+        if (base && midOff + 64u <= asz) {
+            char *dst = hexRow;
+            for (int b = 0; b < 32; ++b) dst += snprintf(dst, 4, "%02x", base[midOff + b]);
+        }
+        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
+    }
+    fprintf(fp, "#%u %s id=%u fcc='%s'(0x%08x) %lux%lu bpr=%zu alloc=%zu pl=%zu off=%llu mtl=%llu u=0x%llx sd=%u sh=%d ro=%d row=%s\\n",
+            idx, tag, surfId, fcc, fourcc, (unsigned long)w, (unsigned long)h, bpr, allocSz,
+            planeCnt, (unsigned long long)planeOff, (unsigned long long)mtlFmt,
+            (unsigned long long)usage, seed, shadow ? 1 : 0, wantRo ? 1 : 0, hexRow);
+    fclose(fp);
+}
+
+__attribute__((constructor(101))) static void nm_v2_apply_diag_bootargs(void) {
     char args[2048] = {};
     size_t sz = sizeof(args) - 1;
     if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) != 0) return;
     const char *at = nm_v2_bootarg_token(args, "nm=");
     if (!at) return;
     const unsigned long mask = strtoul(at + 3, nullptr, 0);
+    gNmDiagMask.store(mask, std::memory_order_relaxed);
     if (!mask) return;
     auto on = [](const char *k) { setenv(k, "1", 0); };
     if (mask & 0x01UL) { on("NATIVE_METAL_DISABLE_UBWC"); on("NATIVE_METAL_DISABLE_HEAP_UBWC"); on("NATIVE_METAL_DISABLE_MULTIMIP_UBWC"); on("NATIVE_METAL_DISABLE_SHARED_RT_UBWC"); on("NATIVE_METAL_DISABLE_3D_UBWC"); on("NATIVE_METAL_DISABLE_D32FS8_UBWC"); }
@@ -487,11 +524,41 @@ def build_native_metal_v2(
     if (mask & 0x20UL) { on("NATIVE_METAL_DISABLE_A750_GENERIC_CLEAR"); on("NATIVE_METAL_DISABLE_BLIT_COALESCE"); on("NATIVE_METAL_DISABLE_CP_MEMCPY"); on("NATIVE_METAL_DISABLE_A2D_COPY_BUF"); on("NATIVE_METAL_DISABLE_B2T_UNALIGNED_A2D"); }
     if (mask & 0x40UL) { on("NATIVE_METAL_DISABLE_PASS_CACHE"); on("NATIVE_METAL_DISABLE_PER_DRAW_SDS"); on("NATIVE_METAL_DISABLE_LRZ"); on("NATIVE_METAL_DISABLE_FAST_Z"); on("NATIVE_METAL_DISABLE_ZERO_DRAW_SYSMEM"); }
     if (mask & 0x80UL) { on("NATIVE_METAL_DISABLE_DISK_CACHE"); on("NM_AIR_DISABLE_AS1_UBO_PROMOTE"); on("NM_AIR_DISABLE_AS1_SSBO_PROMOTE"); on("NM_AIR_DISABLE_ARGBUF_UBO_PROMOTE"); on("NM_AIR_DISABLE_ARGBUF_TEX_PROMOTE"); on("NM_AIR_DISABLE_ARGBUF_TP_PROMOTE"); }
+    if (mask & 0x200UL) { on("NM_V2_DISABLE_WS_APPLE3"); on("NM_V2_DISABLE_WS_APPLE4"); }
 }
 
 """ + ctor_anchor
     require(ctor_anchor in mm_txt_inject, "ctor anchor missing")
-    mm_file.write_text(mm_txt_inject.replace(ctor_anchor, ctor_patch, 1), encoding="utf-8")
+    mm_txt_inject = mm_txt_inject.replace(ctor_anchor, ctor_patch, 1)
+
+    # Hook 0x200: compressionType -> None
+    old_comp = "- (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }"
+    new_comp = "- (MTLTextureCompressionType)compressionType { return (gNmDiagMask.load(std::memory_order_relaxed) & 0x200UL) ? MTLTextureCompressionTypeNone : MTLTextureCompressionTypeLossless; }"
+    require(old_comp in mm_txt_inject, "compressionType anchor missing")
+    mm_txt_inject = mm_txt_inject.replace(old_comp, new_comp, 1)
+
+    # Hook 0x400: disable Owned BO pool reuse
+    old_pop = "    if (!_dev || !outInfo || allocBytes < minBytes || allocBytes > maxSingle) {"
+    new_pop = "    if ((gNmDiagMask.load(std::memory_order_relaxed) & 0x400UL) || !_dev || !outInfo || allocBytes < minBytes || allocBytes > maxSingle) {"
+    require(old_pop in mm_txt_inject, "_popOwnedBoForKind anchor missing")
+    mm_txt_inject = mm_txt_inject.replace(old_pop, new_pop, 1)
+
+    # Hook 0x100 (trace) + 0x800 (force shadow upload for all non-scanout IOSurfaces)
+    old_sh = "    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);"
+    new_sh = (
+        "    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);\n"
+        "    if ((gNmDiagMask.load(std::memory_order_relaxed) & 0x800UL) && !bindBiPlanarYCbCr && desc.width != 3200u) { p0NeedsShadow = YES; }\n"
+        "    nm_v2_trace_iosurface(\"ios\", iosurface, surfFourCC, desc.width, desc.height, bpr, allocSize, planeCount, planeOffsetFromPage, rawMtlFmt, (uint64_t)desc.usage, surfId, IOSurfaceGetSeed(iosurface), p0NeedsShadow, nm_v2_is_strict_ro_texture_usage(desc.usage));"
+    )
+    require(old_sh in mm_txt_inject, "p0NeedsShadow anchor missing")
+    mm_txt_inject = mm_txt_inject.replace(old_sh, new_sh, 1)
+
+    old_up = "            needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias;"
+    new_up = "            needsUpload = ((gNmDiagMask.load(std::memory_order_relaxed) & 0x800UL) != 0UL) || !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias;"
+    require(old_up in mm_txt_inject, "needsUpload anchor missing")
+    mm_txt_inject = mm_txt_inject.replace(old_up, new_up, 1)
+
+    mm_file.write_text(mm_txt_inject, encoding="utf-8")
 
     # 1. Build Rust native-metal-v2-ffi staticlib for arm64e-apple-darwin
     cargo_env = dict(os.environ, RUSTC_BOOTSTRAP="1", MACOSX_DEPLOYMENT_TARGET="27.0")
