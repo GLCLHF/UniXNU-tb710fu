@@ -2199,7 +2199,7 @@ extern "C" void tb710fu_a750_report(void)
            gDcvsTempDeciC >= 0 ? (gDcvsTempDeciC % 10) : ((-gDcvsTempDeciC) % 10), gDcvsBcl);
 }
 
-extern "C" void tb710fu_gpu_sleep_quiesce(void)
+extern "C" void tb710fu_a750_sleep_quiesce(void)
 {
     if (hfiHealthy() && native_gpu_dcvs[1] > 1u) {
         (void)sendDcvsVote(1u);

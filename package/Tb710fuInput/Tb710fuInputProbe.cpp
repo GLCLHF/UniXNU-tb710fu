@@ -40,7 +40,7 @@
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
 extern "C" int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));
 extern "C" void tb710fu_cpufreq_sleep_quiesce(void) __attribute__((weak_import));
-extern "C" void tb710fu_gpu_sleep_quiesce(void) __attribute__((weak_import));
+extern "C" void tb710fu_a750_sleep_quiesce(void) __attribute__((weak_import));
 extern "C" volatile uint32_t sheng_system_sleeping = 0u;
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats;
 extern "C" unsigned int tb710fu_wake_ready;
@@ -1895,7 +1895,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
     if (message == kIOMessageSystemWillSleep) {
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
-        if (tb710fu_gpu_sleep_quiesce) tb710fu_gpu_sleep_quiesce();
+        if (tb710fu_a750_sleep_quiesce) tb710fu_a750_sleep_quiesce();
         if (tb710fu_cpufreq_sleep_quiesce) tb710fu_cpufreq_sleep_quiesce();
         (void)tb710fu_backlight_power(false);
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
