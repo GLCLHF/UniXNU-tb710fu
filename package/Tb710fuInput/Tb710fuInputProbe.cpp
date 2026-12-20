@@ -2398,7 +2398,6 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
     if (message == kIOMessageSystemWillSleep) {
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
-        if (tb710fu_a750_sleep_quiesce) tb710fu_a750_sleep_quiesce();
         if (tb710fu_cpufreq_sleep_quiesce) tb710fu_cpufreq_sleep_quiesce();
         (void)tb710fu_backlight_power(false);
         if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
@@ -2409,10 +2408,12 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
     } else if (message == kIOMessageSystemWillPowerOn && root) {
+        __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         const char *why = cover ? "TB710FU hall cover"
                                 : (power ? "TB710FU power key" : "TB710FU standby wake");
         root->claimSystemWakeEvent(root, 1u, why);
     } else if (message == kIOMessageSystemHasPoweredOn) {
+        __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         const auto &st = armcpu_sleep_stats;
         uint64_t hz = 0;

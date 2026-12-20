@@ -1914,7 +1914,12 @@ void dcvsWorker(void *, wait_result_t)
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
     for (;;) {
         tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime);
-        if (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u) { prevTime = mach_absolute_time(); continue; }
+        if (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u) {
+            if (hfiHealthy() && level > 1u && sendDcvsVote(1u)) { level = 1u; downshiftNs = 0; }
+            if (gIfpc.enabled && gIfpc.paused) a750IfpcResumeFromLoad();
+            prevTime = mach_absolute_time();
+            continue;
+        }
         uint32_t ticks = 0;
         if (!hfiHealthy() || hfiCoreRead32(kBusyLo, ticks)) break;
         if (gIfpc.enabled) {
@@ -2057,7 +2062,12 @@ void dcvsWorker(void *, wait_result_t)
             if (target > limit) target = limit;
         }
         if (target != level) {
-            if (!sendDcvsVote(target)) { native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u; break; }
+            if (!sendDcvsVote(target)) {
+                native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u;
+                if (!hfiHealthy()) break;
+                prevTime = mach_absolute_time();
+                continue;
+            }
             level = target;
             downshiftNs = 0;
         }
@@ -2358,6 +2368,5 @@ extern "C" void tb710fu_a750_report(void)
 
 extern "C" void tb710fu_a750_sleep_quiesce(void)
 {
-    if (hfiHealthy() && native_gpu_dcvs[1] > 1u) (void)sendDcvsVote(1u);
-    if (gIfpc.enabled && gIfpc.paused) a750IfpcResumeFromLoad();
+    // Safe no-op: dcvsWorker itself drops GPU to level 1 and resumes IFPC when sheng_system_sleeping != 0.
 }

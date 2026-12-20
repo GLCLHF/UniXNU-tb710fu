@@ -851,7 +851,6 @@ extern "C" bool tb710fu_backlight_power(bool on)
     if (gBlLastResult == 0) {
         __atomic_store_n(&gBlPanelOff, on ? 0u : 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&native_legacy_panel_off, on ? 0u : 1u, __ATOMIC_RELEASE);
-        if (tb710fu_display_vblank_pause) tb710fu_display_vblank_pause(!on);
         if (on) {
             ++gBlWakes;
             gAutoJumpNext = true;
