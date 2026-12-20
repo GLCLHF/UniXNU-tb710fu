@@ -510,6 +510,8 @@ extern "C" void tb710fu_battery_report(void)
     } else {
         printf("TB710FU power: USB input sample unavailable\n");
     }
+    printf("TB710FU batt-raw: pct=%d cap=%d full=%d des=%d valid=%08x\n",
+           native_battery_stats[3], s.capacity_x100, s.full_mah, s.design_mah, sample.valid);
 }
 
 extern "C" void tb710fu_battery_start(void)

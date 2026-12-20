@@ -36,6 +36,7 @@ extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 extern uint64_t tb710fu_touch_last_mach(void);
 extern bool tb710fu_backlight_is_off(void);
 extern int tb710fu_a750_temp_deci_c(void);
+extern volatile uint32_t sheng_system_sleeping;
 }
 
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void);
@@ -524,6 +525,10 @@ void governorThread(void *, wait_result_t) {
         const bool quietPanel = deepIdle && !fastPoll && tb710fu_backlight_is_off();
         tb710fu_governor_wait(quietPanel ? 64u : (fastPoll ? 6u : policy.idleCpuMs), lastT);
         const bool screenOff = tb710fu_backlight_is_off();
+        if (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u) {
+            lastT = mach_absolute_time();
+            continue;
+        }
         const uint64_t t = mach_absolute_time();
         const uint64_t dt = t - lastT;
         lastT = t;
@@ -921,5 +926,18 @@ extern "C" void tb710fu_cpufreq_report(void) {
                meanMHz[0], meanMHz[1], meanMHz[2], meanMHz[3],
                meanBusy[0], meanBusy[1], meanBusy[2], meanBusy[3],
                changes[0], changes[1], changes[2], changes[3]);
+    }
+}
+
+extern "C" void tb710fu_cpufreq_sleep_quiesce(void) {
+    if (!gLock) return;
+    IOLockLock(gLock);
+    for (unsigned d = 0; d < kDomains; ++d) {
+        if (gDomain[d].va && gLevels[d].count) setDomainLevel(d, 0);
+    }
+    if (gL3.va && gL3Levels.count) setL3Level(0);
+    IOLockUnlock(gLock);
+    if (gDdr.ready && gDdr.curLevel != 0u) {
+        (void)sendCpuDdrVote(0u);
     }
 }

@@ -782,6 +782,8 @@ extern "C" void tb710fu_backlight_init(void)
     IOLockUnlock(lock);
 }
 
+extern "C" volatile uint32_t native_legacy_panel_off = 0u;
+
 extern "C" bool tb710fu_backlight_power(bool on)
 {
     IOLock *lock = ensure_bl_lock();
@@ -815,6 +817,7 @@ extern "C" bool tb710fu_backlight_power(bool on)
     gBlLastResult = run_backlight_op(on ? kOpPowerOn : kOpPowerOff, 0u);
     if (gBlLastResult == 0) {
         __atomic_store_n(&gBlPanelOff, on ? 0u : 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&native_legacy_panel_off, on ? 0u : 1u, __ATOMIC_RELEASE);
         if (on) {
             ++gBlWakes;
             gAutoJumpNext = true;
@@ -849,6 +852,7 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     if (gBlLastResult == 0) {
         ++gBlSets;
         __atomic_store_n(&gBlPanelOff, level == 0u ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&native_legacy_panel_off, level == 0u ? 1u : 0u, __ATOMIC_RELEASE);
     }
     const int rc = gBlLastResult;
     IOLockUnlock(lock);

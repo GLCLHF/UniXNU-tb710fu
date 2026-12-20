@@ -43,7 +43,15 @@ static const char policy_watchdogd[] =
     "<key>com.apple.watchdogd</key><true/>"
     "<key>com.apple.lskdd</key><true/>"
     "<key>com.apple.CSCSupportd</key><true/>"
-    "<key>com.apple.mdmclient.daemon.runatboot</key><true/>";
+    "<key>com.apple.mdmclient.daemon.runatboot</key><true/>"
+    "<key>com.apple.PerfPowerServices</key><true/>"
+    "<key>com.apple.PerfPowerServicesExtended</key><true/>"
+    "<key>com.apple.perfpowermetricd</key><true/>"
+    "<key>com.apple.siriinferenced</key><true/>"
+    "<key>com.apple.siriknowledged</key><true/>"
+    "<key>com.apple.siriactionsd</key><true/>"
+    "<key>com.apple.duetexpertd</key><true/>"
+    "<key>com.apple.modelcatalogd</key><true/>";
 static const char policy_tail[] = "</dict></plist>\n";
 
 static void

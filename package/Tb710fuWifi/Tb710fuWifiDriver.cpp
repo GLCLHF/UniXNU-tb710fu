@@ -1545,7 +1545,7 @@ int sendCtrlRequest(unsigned op)
          * driver_sheng.c:135-138, staying well under ath12k's single-WMI-scan channel cap). */
         uint8_t wildcard[33] = {};
         static const uint32_t freqs[] = {
-            2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+            2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5260, 5320,
             5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825
         };
         if (nw_control_put(&b, NW_CONTROL_ATTR_SCAN_SSIDS, wildcard, sizeof(wildcard)) ||
@@ -1779,12 +1779,16 @@ int stageAth12k(uint32_t mode)
         (void)wifiScanRetryDue(now);
         if (now >= nextReport) {
             nextReport = now + 30000ull;
-            struct nw_wifi_status st = {};
-            nw_wifi_status_get(&st);
-            printf("TB710FU Wifi: heartbeat stage=%u sta=%u bss=%u scans=%u frames=%u msi=%u(%08x) dma=%zu/%zuK\n",
-                   nw_wifi_stats.stage, st.state, nw_wifi_stats.bss_seen, nw_wifi_stats.scans,
-                   nw_wifi_stats.frames, (unsigned)gMsiCount, (unsigned)gMsiBits,
-                   gArena.used >> 10, gArena.bytes >> 10);
+            uint32_t wifiLog = 0;
+            PE_parse_boot_argn("log-wifi", &wifiLog, sizeof(wifiLog));
+            if (wifiLog) {
+                struct nw_wifi_status st = {};
+                nw_wifi_status_get(&st);
+                printf("TB710FU Wifi: heartbeat stage=%u sta=%u bss=%u scans=%u frames=%u msi=%u(%08x) dma=%zu/%zuK\n",
+                       nw_wifi_stats.stage, st.state, nw_wifi_stats.bss_seen, nw_wifi_stats.scans,
+                       nw_wifi_stats.frames, (unsigned)gMsiCount, (unsigned)gMsiBits,
+                       gArena.used >> 10, gArena.bytes >> 10);
+            }
         }
         if (!busy) {
             /* Idle sleep instead of the old IOSleep(1). Nothing here depends on

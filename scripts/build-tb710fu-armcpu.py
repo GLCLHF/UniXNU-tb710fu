@@ -82,14 +82,20 @@ def transform_armcpu(text):
          '                                                        boolean_t (*migrate_local_timers) (void)) __attribute__((weak_import));\n'
          'extern "C" void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id) __attribute__((weak_import));\n'
          'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
+         'extern "C" volatile uint32_t native_external_display_active __attribute__((weak_import));\n'
          'extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));\n'
          'extern "C" bool sheng_sched_has_active_gpu_render (void) __attribute__((weak_import));',
-         'extern "C" __attribute__((weak)) boolean_t (*arm64_platform_idle_enter_hook) (cpu_id_t cpu_id, boolean_t no_local_timer,\n'
-         '                                                                              boolean_t (*migrate_local_timers) (void)) = nullptr;\n'
-         'extern "C" __attribute__((weak)) void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id) = nullptr;\n'
-         'extern "C" __attribute__((weak)) volatile uint32_t native_legacy_panel_off = 0;\n'
-         'extern "C" __attribute__((weak)) volatile uint32_t sheng_system_sleeping = 0;\n'
+         'extern "C" boolean_t (*arm64_platform_idle_enter_hook) (cpu_id_t cpu_id, boolean_t no_local_timer,\n'
+         '                                                        boolean_t (*migrate_local_timers) (void));\n'
+         'extern "C" void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id);\n'
+         'extern "C" volatile uint32_t native_legacy_panel_off;\n'
+         'extern "C" __attribute__((weak)) volatile uint32_t native_external_display_active = 0;\n'
+         'extern "C" volatile uint32_t sheng_system_sleeping;\n'
          'extern "C" __attribute__((weak)) bool sheng_sched_has_active_gpu_render (void) { return false; }'),
+        # Always install PSCI idle hooks (safe mode=0 WFI by default unless armcpu-psci-idle=N)
+        # so runtime testing (`psci 3` canary / `psci 2` adaptive / `psci 0` off) works via COM11.
+        ('    if (psciIdle != 0 && &arm64_platform_idle_enter_hook && &arm64_platform_idle_resume_hook &&',
+         '    if (&arm64_platform_idle_enter_hook && &arm64_platform_idle_resume_hook &&'),
         # Enable platform sleep by default (pass platform-sleep=0 to disable)
         # without adding bytes to the 1024-byte boot-args budget.
         ('    unsigned sleep = 0;\n'
@@ -114,7 +120,7 @@ def transform_armcpu(text):
          '    return;\n'
          '  }\n'
          '  const uint64_t tickTicks = board != nullptr && board->tick != nullptr && board->tick_s != 0 ? uint64_t (board->tick_s) * gCounterHz : 0;',
-         '  const uint64_t tickTicks = board && board->should_wake ? gCounterHz / 50u : 0;\n'
+         '  const uint64_t tickTicks = armcpu_sleep_armed (keep) ? (board != nullptr && board->tick != nullptr && board->tick_s != 0 ? uint64_t (board->tick_s) * gCounterHz : 0) : (board && board->should_wake ? gCounterHz / 50u : 0);\n'
          '  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER && tickTicks == 0) {\n'
          '    st.unarmed = st.unarmed + 1;\n'
          '    st.last_reason = ArmcpuWakeNone;\n'
@@ -224,7 +230,7 @@ def main():
     driver = tree / 'refer/Tb710fuArmCpu'
     src = driver / 'ArmCpu.cpp'
     revision = subprocess.check_output(['git', '-C', str(driver), 'rev-parse', 'HEAD'], text=True).strip()
-    if revision != '071fc8efce52268918ce8d839c6a2721ab3d8bbf':
+    if revision != '13a27d44b1693cfe9073af6ab6264f8a307eccf7':
         raise SystemExit('Unexpected ArmCpu revision')
     if not src.is_file():
         raise SystemExit(f'Missing pinned ArmCpu source: {src}')
