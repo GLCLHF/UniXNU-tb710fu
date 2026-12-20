@@ -431,6 +431,68 @@ def build_native_metal_v2(
         shutil.rmtree(obj_dir)
     obj_dir.mkdir(parents=True)
 
+
+    # Diagnostic boot-arg mask `nm=<hex>` constructor + `NATIVE_METAL_DISABLE_GMEM` support
+    # so we can bisect UBWC / TILE6_3 / GMEM / FastSync / SyncSubmit / Blit / PassCache / AIR
+    # via 15-second unixnu.toml edits with zero cloud rebuilds!
+    ffi_rs = source / "rust/native-metal-v2-ffi/src/lib.rs"
+    ffi_txt = ffi_rs.read_text(encoding="utf-8")
+    old_bf = (
+        "const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING\n"
+        "    | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING\n"
+        "    | native_metal_schema::batch_flags::ALLOW_UBWC;"
+    )
+    new_bf = (
+        "fn xnu_batch_flags() -> u32 {\n"
+        "    static FLAGS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();\n"
+        "    *FLAGS.get_or_init(|| {\n"
+        "        let mut f = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING;\n"
+        "        let no_gmem = std::env::var(\"NATIVE_METAL_DISABLE_GMEM\").ok().as_deref() == Some(\"1\");\n"
+        "        let no_ubwc = std::env::var(\"NATIVE_METAL_DISABLE_UBWC\").ok().as_deref() == Some(\"1\");\n"
+        "        if !no_gmem { f |= native_metal_schema::batch_flags::ALLOW_GMEM_BINNING; }\n"
+        "        if !no_ubwc { f |= native_metal_schema::batch_flags::ALLOW_UBWC; }\n"
+        "        f\n"
+        "    })\n"
+        "}\n"
+        "const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING;"
+    )
+    require(old_bf in ffi_txt, "XNU_BATCH_FLAGS anchor missing")
+    ffi_txt = ffi_txt.replace(old_bf, new_bf, 1)
+    ffi_txt = ffi_txt.replace("XNU_BATCH_FLAGS)", "xnu_batch_flags())")
+    old_rep_bf = (
+        "            native_metal_schema::batch_flags::RELEASE_NO_SAMPLING\n"
+        "                | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING\n"
+        "                | native_metal_schema::batch_flags::ALLOW_UBWC,"
+    )
+    require(old_rep_bf in ffi_txt, "replacement batch_flags anchor missing")
+    ffi_txt = ffi_txt.replace(old_rep_bf, "            xnu_batch_flags(),", 1)
+    ffi_rs.write_text(ffi_txt, encoding="utf-8")
+
+    mm_txt_inject = mm_file.read_text(encoding="utf-8")
+    ctor_anchor = "__attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {"
+    ctor_patch = """__attribute__((constructor(101))) static void nm_v2_apply_diag_bootargs(void) {
+    char args[2048] = {};
+    size_t sz = sizeof(args) - 1;
+    if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) != 0) return;
+    const char *at = nm_v2_bootarg_token(args, "nm=");
+    if (!at) return;
+    const unsigned long mask = strtoul(at + 3, nullptr, 0);
+    if (!mask) return;
+    auto on = [](const char *k) { setenv(k, "1", 0); };
+    if (mask & 0x01UL) { on("NATIVE_METAL_DISABLE_UBWC"); on("NATIVE_METAL_DISABLE_HEAP_UBWC"); on("NATIVE_METAL_DISABLE_MULTIMIP_UBWC"); on("NATIVE_METAL_DISABLE_SHARED_RT_UBWC"); on("NATIVE_METAL_DISABLE_3D_UBWC"); on("NATIVE_METAL_DISABLE_D32FS8_UBWC"); }
+    if (mask & 0x02UL) { on("NATIVE_METAL_DISABLE_HEAP_TILED"); on("NATIVE_METAL_DISABLE_SHARED_SR_TILED"); on("NATIVE_METAL_DISABLE_TILED_MIPS"); on("NATIVE_METAL_DISABLE_CS_TILED"); on("NATIVE_METAL_DISABLE_3D_TILED"); }
+    if (mask & 0x04UL) { on("NATIVE_METAL_DISABLE_GMEM"); on("NATIVE_METAL_DISABLE_A750_VSC_GMEM"); on("NATIVE_METAL_DISABLE_HW_VSC"); on("NATIVE_METAL_DISABLE_A750_FB_VSC"); on("NATIVE_METAL_DISABLE_A750_LINEAR_FB_GMEM"); }
+    if (mask & 0x08UL) { on("NATIVE_METAL_DISABLE_FAST_SYNC"); on("NATIVE_METAL_DISABLE_FAST_CCU_BARRIER"); on("NATIVE_METAL_DISABLE_FAST_SYSMEM_END"); on("NATIVE_METAL_DISABLE_FAST_SUBMIT_END"); on("NATIVE_METAL_DISABLE_SHORT_PRESENT"); on("NATIVE_METAL_DISABLE_UBWC_UCHE_COHERENT"); on("NATIVE_METAL_DISABLE_SHADER_UCHE_FAST_SYNC"); on("NATIVE_METAL_DISABLE_CS_UCHE_LOOKAHEAD"); }
+    if (mask & 0x10UL) { on("NM_V2_WS_INLINE_COMMIT"); on("NATIVE_METAL_SYNC_SUBMIT"); on("NATIVE_METAL_DISABLE_CB_COALESCE"); on("NATIVE_METAL_PRESENT_CPU_SYNC"); }
+    if (mask & 0x20UL) { on("NATIVE_METAL_DISABLE_A750_GENERIC_CLEAR"); on("NATIVE_METAL_DISABLE_BLIT_COALESCE"); on("NATIVE_METAL_DISABLE_CP_MEMCPY"); on("NATIVE_METAL_DISABLE_A2D_COPY_BUF"); on("NATIVE_METAL_DISABLE_B2T_UNALIGNED_A2D"); }
+    if (mask & 0x40UL) { on("NATIVE_METAL_DISABLE_PASS_CACHE"); on("NATIVE_METAL_DISABLE_PER_DRAW_SDS"); on("NATIVE_METAL_DISABLE_LRZ"); on("NATIVE_METAL_DISABLE_FAST_Z"); on("NATIVE_METAL_DISABLE_ZERO_DRAW_SYSMEM"); }
+    if (mask & 0x80UL) { on("NATIVE_METAL_DISABLE_DISK_CACHE"); on("NM_AIR_DISABLE_AS1_UBO_PROMOTE"); on("NM_AIR_DISABLE_AS1_SSBO_PROMOTE"); on("NM_AIR_DISABLE_ARGBUF_UBO_PROMOTE"); on("NM_AIR_DISABLE_ARGBUF_TEX_PROMOTE"); on("NM_AIR_DISABLE_ARGBUF_TP_PROMOTE"); }
+}
+
+""" + ctor_anchor
+    require(ctor_anchor in mm_txt_inject, "ctor anchor missing")
+    mm_file.write_text(mm_txt_inject.replace(ctor_anchor, ctor_patch, 1), encoding="utf-8")
+
     # 1. Build Rust native-metal-v2-ffi staticlib for arm64e-apple-darwin
     cargo_env = dict(os.environ, RUSTC_BOOTSTRAP="1", MACOSX_DEPLOYMENT_TARGET="27.0")
     cargo_target = work / "cargo-target"
