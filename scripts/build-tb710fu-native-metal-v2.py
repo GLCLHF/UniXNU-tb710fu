@@ -521,7 +521,7 @@ def build_native_metal_v2(
         "                    } else {\n"
         "                        static std::atomic<uint64_t> sSeedlessNextNs[64];\n"
         "                        const uint64_t nowNs = nm_v2_uptime_ns();\n"
-        "                        const uint32_t slot = (uint32_t)((r->_physRange.surfId ^ (r->_physRange.surfId >> 6)) & 63u);\n"
+        "                        const uint32_t slot = (uint32_t)((r->_res.token_id ^ (r->_res.token_id >> 6)) & 63u);\n"
         "                        const uint64_t nextNs = sSeedlessNextNs[slot].load(std::memory_order_relaxed);\n"
         "                        if (curSeed == 0u || nowNs >= nextNs) {\n"
         "                            // Staggered 50ms (~20Hz) seedless check: catches Terminal/CA seedless TUI edits with <1ms/frame cost during 144Hz app-switch!\n"
