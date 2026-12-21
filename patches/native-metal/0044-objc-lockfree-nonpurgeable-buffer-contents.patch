@@ -115,9 +115,9 @@ ever marked volatile or empty.
          MTLPurgeableState prev = MTLPurgeableStateNonVolatile;
          BOOL track = NO;
          NMV2_LOCK_RAW(_purgeLock) {
-@@ -14464,6 +14488,9 @@
-     return (NSUInteger)_parentRelativeSlice;
- }
+@@ -14242,6 +14266,9 @@
+ - (NSUInteger)bufferOffset { return _bufferOffset; }
+ - (NSUInteger)bufferBytesPerRow { return _iosurfaceShadowRoot ? _iosurfaceShadowRoot->_origBpr : (_isBufferShadow ? _bufShadowOrigBpr : _bytesPerRow); }
  - (uint64_t)gpuAddress {
 +    if (__builtin_expect(!_everPurgeable.load(std::memory_order_acquire), 1)) {
 +        return _res.gpu_va;
