@@ -1413,17 +1413,31 @@ void pen_submit(int in_range, int tip, int barrel1, int barrel2,
     if (in_range) __atomic_add_fetch(&gPenFrames, 1u, __ATOMIC_RELAXED);
 }
 
+static volatile uint64_t gTouchLastMach = 0;
+
+static inline void pogo_note_interaction(void)
+{
+    const uint64_t now = mach_absolute_time();
+    const uint64_t prev = __atomic_exchange_n(&gTouchLastMach, now, __ATOMIC_RELAXED);
+    /* Re-arm CPU/L3/DDR interactive boost when resuming after >120ms idle (24MHz = 2,880,000 ticks) */
+    if (prev == 0ull || now - prev > 2880000ull) {
+        tb710fu_interaction_started(now);
+    }
+}
+
 void pogo_mouse_submit(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel)
 {
     uint8_t report[TB710FU_HID_POGO_MOUSE_BYTES];
     if (!gPogoMouseReport || !gPogoMouseVtableReady || !gPogoMouseDevice) return;
     if (tb710fu_hid_pogo_mouse_report(buttons, dx, dy, wheel, report, sizeof(report)) == 0u) return;
+    pogo_note_interaction();
     (void)submit_report(gPogoMouseDevice, gBuf->pogoMouseVtable, gPogoMouseReport, report, sizeof(report));
 }
 
 void pogo_keyboard_submit(const uint8_t report[8])
 {
     if (!gKeyboardDevice || !gKeyboardVtableReady || !gKeyboardReport || !report) return;
+    pogo_note_interaction();
     (void)submit_report(gKeyboardDevice, gBuf->keyboardVtable, gKeyboardReport, report, 8u);
 }
 
@@ -1550,8 +1564,6 @@ void touch_submit(const struct tb710fu_track_point *points, int count)
     memcpy(gLastTouch, report, length);
     gTouchReportSent = true;
 }
-
-static volatile uint64_t gTouchLastMach = 0;
 
 extern "C" uint64_t tb710fu_touch_last_mach(void)
 {
@@ -2888,9 +2900,15 @@ void keys_start(void)
                     continue;
                 }
 
+                static uint64_t sPogoLastRxMach = 0ull;
                 uint8_t chunk[64];
-                const size_t n = pogo_uart_read_bytes(&gPogoState, chunk, sizeof(chunk));
-                for (size_t i = 0u; i < n; ++i) {
+                bool gotBytes = false;
+                for (unsigned drain = 0u; drain < 8u; ++drain) {
+                    const size_t n = pogo_uart_read_bytes(&gPogoState, chunk, sizeof(chunk));
+                    if (n == 0u) break;
+                    gotBytes = true;
+                    sPogoLastRxMach = mach_absolute_time();
+                    for (size_t i = 0u; i < n; ++i) {
                     if (gPogoState.rxRawLen >= sizeof(gPogoState.rxRaw)) {
                         gPogoState.rxRawLen = 0u;
                     }
@@ -3002,8 +3020,11 @@ void keys_start(void)
                             gPogoState.rxRawLen = 0u;
                         }
                     }
+                    }
                 }
-                IOSleep(5);
+                const uint64_t pogoNow = mach_absolute_time();
+                const bool pogoHot = gotBytes || (sPogoLastRxMach != 0ull && (pogoNow - sPogoLastRxMach) < 3600000ull);
+                IOSleep(pogoHot ? 1 : 8);
             }
             thread_terminate(current_thread());
         };
