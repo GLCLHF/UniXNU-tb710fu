@@ -627,8 +627,19 @@ extern "C" bool native_legacy_publish_brightness(IOService *display)
     const unsigned level = tb710fu_backlight_level_for_percent(static_cast<unsigned>(percent));
     const unsigned ceiling = TB710FU_BACKLIGHT_MAX_NITS * 1000u;
     const unsigned initial = tb710fu_backlight_milli_nits_for_level(level, TB710FU_BACKLIGHT_MAX_NITS);
+    static const int32_t kMarketingTable[17] = {
+        0x00015ae1, 0x0001f646, 0x0002d53f, 0x00041a5e,
+        0x0005f127, 0x0008947b, 0x000c6d50, 0x0011ff3b,
+        0x001a10e5, 0x0025a2d1, 0x0036824e, 0x004ef1aa,
+        0x0071fcee, 0x00a516c9, 0x00ef18d5, 0x01593ba6,
+        static_cast<int32_t>(TB710FU_BACKLIGHT_MAX_NITS << 16),
+    };
+    if (OSData *tbl = OSData::withBytes(kMarketingTable, sizeof(kMarketingTable))) { display->setProperty("backlight-marketing-table", tbl); tbl->release(); }
+    if (OSData *lmax = OSData::withBytes(&kMarketingTable[16], sizeof(kMarketingTable[16]))) { display->setProperty("LmaxProduct", lmax); lmax->release(); }
+    if (OSNumber *lmin = OSNumber::withNumber(2u, 32)) { display->setProperty("LminProduct", lmin); lmin->release(); }
+    if (OSNumber *lmid = OSNumber::withNumber(114u, 32)) { display->setProperty("LmidProduct", lmid); lmid->release(); }
     const bool ok = add_brightness_range(parameters, "brightness", 1u, TB710FU_SY7758_MAX_LEVEL, level) &&
-                    add_brightness_range(parameters, "BrightnessMilliNits", 1u, ceiling, initial) &&
+                    add_brightness_range(parameters, "BrightnessMilliNits", 1355u, ceiling, initial < 1355u ? 1355u : initial) &&
                     display->setProperty("IODisplayParameters", parameters) &&
                     display->setProperty("external", false) &&
                     display->setProperty("backlight-control", true);

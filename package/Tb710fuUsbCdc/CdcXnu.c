@@ -1627,7 +1627,9 @@ static int cdc_prepare(struct tb710fu_cdc_xnu *x)
     cdc_step("dwc3-start", "cdcdwc");
     // Do NOT mask IRQs on 6-core SMP: holding DAIF.I=1 across enumeration
     // blocks cross-CPU IPIs and tripped at cdcunmk in pl12-smp.
-    const int started = tb710fu_dwc3_start(&x->controller, &ops, (uint8_t *)x->dma,
+    unsigned cdcQuiet = 0u;
+    PE_parse_boot_argn("tb710fu-cdc-quiet", &cdcQuiet, sizeof(cdcQuiet));
+    const int started = cdcQuiet ? 0 : tb710fu_dwc3_start(&x->controller, &ops, (uint8_t *)x->dma,
                                           physical, 0x1209, 0x0001, "TB710FUCDC001");
     // The core reset is the first place this board disagrees with a freshly
     // powered Linux core, so keep its whole trace on the frame regardless of
@@ -2218,7 +2220,7 @@ int tb710fu_cdc_yield_to_host(void)
 
 int tb710fu_cdc_usb3_supply(int enable)
 {
-    if (!__atomic_load_n(&gCdcHostPaused, __ATOMIC_ACQUIRE) || !gCdc.rsc ||
+    if ((!__atomic_load_n(&gCdcHostPaused, __ATOMIC_ACQUIRE) && gCdc.controller.dma) || !gCdc.rsc ||
         !gUsb3LdoAddress || !tb710fu_rpmh_irq_update) return 0;
     const struct tb710fu_cdc_rsc_layout layout =
         tb710fu_cdc_rsc_layout(cdc_read(gCdc.rsc, 0));

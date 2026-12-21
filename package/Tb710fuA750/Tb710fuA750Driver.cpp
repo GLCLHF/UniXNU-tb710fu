@@ -1163,7 +1163,7 @@ void activateLlccSlice(GpuLlccSliceState &s, unsigned slice, bool tableWalk)
                 return;
             }
             original[j] = obs;
-            wanted[j] = (!tableWalk && kRegs[j] == 0xf2cu) ? (obs | bit) : (obs & ~bit);
+            wanted[j] = (!tableWalk && (kRegs[j] == 0xf20u || kRegs[j] == 0xf2cu)) ? (obs | bit) : (obs & ~bit);
             if (!empty && obs != wanted[j]) { releaseBanks(); return; }
         }
         active &= ((s.before & 3u) == 1u);
@@ -1342,6 +1342,12 @@ IOReturn initializeCp(bool restarting, uint32_t completed, uint32_t *outRbbm = n
             return kIOReturnIOError;
     }
     if (wr(TB_CP_CP_APERTURE_CNTL_HOST, 0u)) return kIOReturnIOError;
+    if (wr(0x3c03u, 0x00071620u) || wr(0x3c04u, 0x00071620u) ||
+        wr(0x3c05u, 0x00071620u) || wr(0x3c06u, 0x00071620u)) return kIOReturnIOError;
+    uint32_t gbifCx = 0;
+    if (!rd(0x3c00u, gbifCx)) (void)wr(0x3c00u, (gbifCx & ~(7u << 29)) | (1u << 29));
+    if (wr(0xb609u, 0x3fe05ff4u) || wr(0xb60au, 0x3fa0ebeeu) ||
+        wr(0xb60bu, 0x3f5193edu) || wr(0xb60cu, 0x3f0243f0u)) return kIOReturnIOError;
     configureGpuSystemCache();
 
     if (wr(TB_CP_CP_PROTECT_CNTL, 0x0bu)) return kIOReturnIOError;
@@ -1743,6 +1749,7 @@ bool sendDcvsVote(unsigned level)
 
 extern "C" uint64_t tb710fu_touch_last_mach(void);
 extern "C" bool tb710fu_backlight_is_off(void);
+extern "C" volatile uint32_t sheng_system_sleeping;
 
 void dcvsWorker(void *, wait_result_t)
 {
@@ -1790,6 +1797,7 @@ void dcvsWorker(void *, wait_result_t)
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
     for (;;) {
         tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime);
+        if (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u) { if (hfiHealthy() && level > 1u && sendDcvsVote(1u)) { level = 1u; downshiftNs = 0; } prevTime = mach_absolute_time(); continue; }
         uint32_t ticks = 0;
         if (!hfiHealthy() || hfiCoreRead32(kBusyLo, ticks)) break;
         const uint64_t now = mach_absolute_time();
