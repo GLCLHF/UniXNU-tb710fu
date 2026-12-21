@@ -71,6 +71,56 @@ struct PowerSample {
 IOSimpleLock *gPowerSampleLock;
 PowerSample gPowerSample;
 
+struct PdTraceEntry {
+    uint32_t uptime_s;
+    int32_t usb_mv;
+    int32_t usb_ma;
+    int32_t bat_ma;
+    int16_t pct;
+    int8_t ext;
+    int8_t chg;
+    int8_t adap;
+    int8_t susp;
+    uint32_t ucsi_st;
+    uint32_t ucsi_rdo;
+};
+constexpr unsigned kPdTraceSize = 32u;
+PdTraceEntry gPdTrace[kPdTraceSize];
+unsigned gPdTraceHead = 0u;
+unsigned gPdTraceCount = 0u;
+
+void recordPdTraceLocked(const Tb710fuBatterySnapshot &s, uint32_t ucsi_st, uint32_t ucsi_rdo)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint32_t sec = static_cast<uint32_t>(ns / 1000000000ULL);
+    if (gPdTraceCount > 0u) {
+        const auto &prev = gPdTrace[(gPdTraceHead + kPdTraceSize - 1u) % kPdTraceSize];
+        const bool sameState = (prev.ext == (s.external ? 1 : 0)) &&
+                               (prev.chg == (s.charging ? 1 : 0)) &&
+                               (prev.adap == static_cast<int8_t>(s.adapter_type)) &&
+                               (prev.susp == static_cast<int8_t>(s.input_suspended)) &&
+                               (prev.ucsi_st == ucsi_st) &&
+                               (prev.ucsi_rdo == ucsi_rdo) &&
+                               (prev.usb_mv / 1000 == s.adapter_mv / 1000);
+        if (sameState && (sec - prev.uptime_s) < 60u) return;
+    }
+    auto &e = gPdTrace[gPdTraceHead];
+    e.uptime_s = sec;
+    e.usb_mv = s.adapter_mv;
+    e.usb_ma = s.adapter_ma;
+    e.bat_ma = s.current_ma;
+    e.pct = static_cast<int16_t>(s.percent);
+    e.ext = s.external ? 1 : 0;
+    e.chg = s.charging ? 1 : 0;
+    e.adap = static_cast<int8_t>(s.adapter_type);
+    e.susp = static_cast<int8_t>(s.input_suspended);
+    e.ucsi_st = ucsi_st;
+    e.ucsi_rdo = ucsi_rdo;
+    gPdTraceHead = (gPdTraceHead + 1u) % kPdTraceSize;
+    if (gPdTraceCount < kPdTraceSize) ++gPdTraceCount;
+}
+
 bool hasSampleFields(uint32_t valid, uint32_t fields)
 {
     return (valid & fields) == fields;
@@ -243,6 +293,7 @@ class Tb710fuBattery : public IOPMPowerSource {
             const PowerSample sample = {s, bm.valid, bm.cycles_done, mach_absolute_time()};
             IOSimpleLockLock(lock);
             gPowerSample = sample;
+            recordPdTraceLocked(s, ucsi.status_valid ? ucsi.status : 0u, ucsi.status_valid ? ucsi.rdo : 0u);
             IOSimpleLockUnlock(lock);
         }
         setBatteryInstalled(s.present);
@@ -462,9 +513,8 @@ class Tb710fuBattery : public IOPMPowerSource {
 public:
     bool startBattery() {
         tb710fu_battmgr_init(&bm);
-        uint32_t ma = 1500;
-        (void)PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma);
-        bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
+        uint32_t ma = 0;
+        if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
         sdpLimit = bm.sdp_limit_ua;
         uint32_t enableUcsi = 1;
         PE_parse_boot_argn("tb710fu-ucsi", &enableUcsi, sizeof enableUcsi);
@@ -541,6 +591,22 @@ extern "C" void tb710fu_battery_report(void)
     }
     printf("TB710FU batt-raw: pct=%d cap=%d full=%d des=%d valid=%08x\n",
            s.percent, native_battery_raw[0], s.full_mah, s.design_mah, sample.valid);
+    PdTraceEntry snap[kPdTraceSize];
+    unsigned cnt = 0u, head = 0u;
+    if (IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE)) {
+        IOSimpleLockLock(lock);
+        cnt = gPdTraceCount; head = gPdTraceHead;
+        for (unsigned i = 0u; i < cnt; ++i) {
+            snap[i] = gPdTrace[(head + kPdTraceSize - cnt + i) % kPdTraceSize];
+        }
+        IOSimpleLockUnlock(lock);
+    }
+    const unsigned show = cnt > 16u ? 16u : cnt;
+    for (unsigned i = cnt - show; i < cnt; ++i) {
+        const auto &e = snap[i];
+        printf("TB710FU pd-trace[%u]: t=%us ext=%d chg=%d adap=%d susp=%d usb=%dmV/%dmA bat=%dmA pct=%d ucsi=%08x rdo=%08x\n",
+               i, e.uptime_s, e.ext, e.chg, e.adap, e.susp, e.usb_mv, e.usb_ma, e.bat_ma, e.pct, e.ucsi_st, e.ucsi_rdo);
+    }
 }
 
 extern "C" void tb710fu_battery_start(void)
