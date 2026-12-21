@@ -126,7 +126,7 @@ ever marked volatile or empty.
  }
  - (uint64_t)gpuHandle {
 @@ -14499,13 +14526,22 @@
-     return MTLResourceID{fallbackTok};
+     return MTLResourceID{fallbackTok ? fallbackTok : _globalTraceObjectID};
  }
  - (uint64_t)allocationID {
 +    if (__builtin_expect(!_everPurgeable.load(std::memory_order_acquire), 1)) {
