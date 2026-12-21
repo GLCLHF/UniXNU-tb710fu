@@ -1059,7 +1059,7 @@ int stageGmuFirmwareAndHfi()
         memcpy(dbCopy + off, &v, 4u);
     }
     dbMap->release();
-    unsigned ifpcArg = 1u;
+    unsigned ifpcArg = 0u; // TB710FU V44: default OFF (A740 IFPC reglist poisons SM8650 A750 across sleep; opt-in via gpu-ifpc=1)
     PE_parse_boot_argn("gpu-ifpc", &ifpcArg, sizeof(ifpcArg));
     gIfpc.wanted = (ifpcArg != 0u);
     ShengGmuVoteInputs votes{};
@@ -1921,7 +1921,13 @@ void dcvsWorker(void *, wait_result_t)
             continue;
         }
         uint32_t ticks = 0;
-        if (!hfiHealthy() || hfiCoreRead32(kBusyLo, ticks)) break;
+        if (!hfiHealthy() || hfiCoreRead32(kBusyLo, ticks)) {
+            IOSleep(50);
+            if (!hfiHealthy() || hfiCoreRead32(kBusyLo, ticks)) {
+                printf("TB710FU A750: dcvs exiting after HFI unhealthy\n");
+                break;
+            }
+        }
         if (gIfpc.enabled) {
             uint32_t gxSt = 3u;
             if (!hfiCoreRead32(SHENG_GMU_REG_GX_STATUS, gxSt)) {
