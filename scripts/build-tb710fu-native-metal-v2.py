@@ -463,6 +463,7 @@ def build_native_metal_v2(
     # through coherent shadow BO + V48 ZERO-WC-READ WB-RAM hash + write-only flat memcpy
     # stacked cleanly on top of NativeMetal@24d1597 + upstream 0041 async RO shadow & 0049-0053!
     mm_text = mm_file.read_text(encoding="utf-8")
+    require("std::atomic<bool> _everPurgeable;" in mm_text, "0044 failed to declare _everPurgeable!")
     _s_old = "    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);"
     _s_new = (
         "    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);\n"
