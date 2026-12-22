@@ -40,6 +40,7 @@ extern "C" void tb710fu_bluetooth_probe(void) __attribute__((weak_import));
 extern "C" IOService *native_keyevents_allocate(void);
 extern "C" IOService *native_aes_allocate(void);
 extern "C" void native_tb710fu_gop_display_start(void);
+extern "C" void sheng_fp_publish_platform_properties(void);
 /* Answered by CdcXnu.c: 1 when a CDC worker was queued for this boot and will
  * start the display itself once its platform is live. Weak, so a build without
  * that archive keeps the unconditional start below. */
@@ -320,6 +321,7 @@ extern "C" void native_tb710fu_services_start(void)
     }
 
     installRamNvram(resources);
+    sheng_fp_publish_platform_properties();
 
     if (IOService *aks = native_keyevents_allocate()) {
         const char *step = !aks->init() ? "init" : !aks->attach(resources) ? "attach" :

@@ -1718,9 +1718,10 @@ extern "C" void tb710fu_otg_ucsi_update(int connected, int usb, int partner, uin
     }
     int nextRole = gRoleWanted;
     gCableDetached = connected == 0;
-    if (connected != 0 && (partner == 2 || partner == 4)) {
+    const bool isPowerSinkOnly = (usb == 0) && (((status >> 20) & 1u) == 0u);
+    if (connected != 0 && (partner == 2 || partner == 4) && !isPowerSinkOnly) {
         nextRole = kRoleHost;
-    } else if (connected != 0 && partner == 1) {
+    } else if (connected != 0 && (partner == 1 || isPowerSinkOnly)) {
         nextRole = kRoleDevice;
     }
     if (gRoleWanted != nextRole) {

@@ -225,7 +225,8 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         '}'
     )
     aes_keyfn_new = (
-        'enum : uint32_t { kFairPlayLocalKeySelector = 0x899, kNonceEntangleSelector = 0x8a4 };\n'
+        'enum : uint32_t { kFairPlayLocalKeySelector = 0x899, kFairPlayExtraKeySelector = 0x89c, kNonceEntangleSelector = 0x8a4 };\n'
+        'static const char kFairPlayExtraKeyLabel[] = "UniXNU software AES key 0x89c";\n'
         'static const char kFairPlayKeyLabel[] = "UniXNU software AES key 0x899";\n'
         'static const char kNonceKeyLabel[] = "UniXNU software AES key 0x8a4";\n'
         'static bool readUniqueChipId(uint64_t *chipOut)\n'
@@ -263,7 +264,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
     aes_sup_new = (
         '  bool isKeySupported(unsigned selector) override {\n'
         '    if (selector == 0) return true;\n'
-        '    if (selector == kFairPlayLocalKeySelector || selector == kNonceEntangleSelector)\n'
+        '    if (selector == kFairPlayLocalKeySelector || selector == kFairPlayExtraKeySelector || selector == kNonceEntangleSelector)\n'
         '      return readUniqueChipId(nullptr);\n'
         '    return false;\n'
         '  }'
@@ -288,6 +289,10 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         '  if (key->selector == kNonceEntangleSelector && key->bits == 128 &&\n'
         '      derivedDeviceKey(kNonceKeyLabel, sizeof(kNonceKeyLabel), &derived)) {\n'
         '    __atomic_fetch_add(&native_aes_nonce_key_uses, 1, __ATOMIC_RELAXED);\n'
+        '    key = &derived;\n'
+        '  } else if (key->selector == kFairPlayExtraKeySelector && key->bits == 128 &&\n'
+        '             derivedDeviceKey(kFairPlayExtraKeyLabel, sizeof(kFairPlayExtraKeyLabel), &derived)) {\n'
+        '    __atomic_fetch_add(&native_aes_fairplay_key_uses, 1, __ATOMIC_RELAXED);\n'
         '    key = &derived;\n'
         '  } else if (key->selector == kFairPlayLocalKeySelector && key->bits == 128 &&\n'
         '             derivedDeviceKey(kFairPlayKeyLabel, sizeof(kFairPlayKeyLabel), &derived)) {\n'
@@ -451,6 +456,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (gen_aks, []),
         (gen_aes, ['-DNATIVE_AES_DARWIN26=1']),
         (device / 'package/AppleKeyStoreHooks.cpp', []),
+        (device / 'package/FairPlayIdentity.cpp', []),
         (device / 'package/Tb710fuEthernet.cpp', []),
         (device / 'package/Tb710fuCpuFreq.cpp', []),
         (device / 'package/Tb710fuWatchdog.cpp', []),

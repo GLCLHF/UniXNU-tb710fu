@@ -151,7 +151,7 @@ public:
     uint64_t sharedDspAddress = 0;
     uint32_t stage = 0;
     uint32_t lastError = Tb710fuAudioNoError;
-    int32_t volumeDb = 0;
+    int32_t volumeDb = -18;
     uint32_t muted = 0;
     uint32_t streamMask = 0;
     uint32_t ampEnableAttempts = 0;
