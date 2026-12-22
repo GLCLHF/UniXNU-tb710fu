@@ -24,7 +24,7 @@ defaults:
     shell: bash
 jobs:
   firmware:
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -50,9 +50,8 @@ jobs:
       - name: Install official CLANGPDB host tools
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc nasm acpica
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm build-essential uuid-dev mtools device-tree-compiler nasm acpica-tools python3-is-python3
       - name: Build LZMA-capable firmware and verify nested modules
         env:
           GITHUB_TOKEN: ${{ github.token }}
