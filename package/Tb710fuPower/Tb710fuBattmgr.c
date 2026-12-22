@@ -101,7 +101,17 @@ void tb710fu_battmgr_refresh(Tb710fuBattmgr *b, int slow)
 
 uint32_t tb710fu_battmgr_next(Tb710fuBattmgr *b, uint8_t out[TB710FU_BATTMGR_REQUEST_BYTES])
 {
-    if (b->in_flight || b->limit_in_flight) return 0;
+    if (b->in_flight || b->limit_in_flight || b->chg_in_flight) return 0;
+    if (b->chg_due) {
+        header(out, TB710FU_BATTMGR_OP_BATTERY_SET);
+        put32(out + 12, 0);
+        put32(out + 16, 10); /* BATT_CHG_CTRL_LIM */
+        put32(out + 20, b->chg_due);
+        b->chg_in_flight = 1;
+        b->chg_due = 0;
+        b->chg_tries++;
+        return TB710FU_BATTMGR_REQUEST_BYTES;
+    }
     if (b->limit_due) {
         header(out, TB710FU_BATTMGR_OP_USB_SET);
         put32(out + 12, 0);
@@ -144,6 +154,19 @@ static void check_limit(Tb710fuBattmgr *b)
     b->limit_due = want;
 }
 
+static void check_chg_limit(Tb710fuBattmgr *b)
+{
+    if (!b->chg_limit_ua) return;
+    const int online = (b->valid & (1u << BmUsbOnline)) && b->value[BmUsbOnline];
+    if (!online) { b->chg_tries = 0; return; }
+    if (b->chg_tries >= 3) return;
+    if ((b->valid >> BmCtrlLimit) & 1u) {
+        const int32_t cur = b->value[BmCtrlLimit];
+        if (cur > 0 && (uint32_t)cur <= b->chg_limit_ua + 100000u) return;
+    }
+    b->chg_due = b->chg_limit_ua;
+}
+
 /* Ends the cycle when the cursor ran past the last field; starts the remembered one. Returns 1 when a cycle ended. */
 static int finish(Tb710fuBattmgr *b)
 {
@@ -151,6 +174,7 @@ static int finish(Tb710fuBattmgr *b)
     b->cursor = NO_CYCLE;
     b->cycles_done++;
     check_limit(b);
+    check_chg_limit(b);
     if (b->refresh_wanted) {
         const int slow = b->refresh_wanted == 2;
         b->refresh_wanted = 0;
@@ -161,6 +185,7 @@ static int finish(Tb710fuBattmgr *b)
 
 void tb710fu_battmgr_timeout(Tb710fuBattmgr *b)
 {
+    if (b->chg_in_flight) {b->chg_in_flight = 0; b->chg_result = -60; b->timeouts++; return;}
     if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -60; b->timeouts++; return;}
     if (b->cursor == NO_CYCLE || !b->in_flight) return;
     b->timeouts++;
@@ -187,6 +212,14 @@ int tb710fu_battmgr_receive(Tb710fuBattmgr *b, const uint8_t *data, uint32_t len
     }
     if (type != TB710FU_BATTMGR_TYPE_REQUEST) {b->ignored++; return BmIgnored;}
     if (opcode == TB710FU_BATTMGR_OP_REQUEST_NOTIFICATION) {b->enabled = 1; return BmEnabled;}
+    if (opcode == TB710FU_BATTMGR_OP_BATTERY_SET) {
+        if (!b->chg_in_flight || length < 24 || le32(data + 12) != 10) {b->ignored++; return BmIgnored;}
+        b->chg_result = (int32_t)le32(data + 20);
+        if (!b->chg_result) b->chg_sets++;
+        b->chg_in_flight = 0;
+        tb710fu_battmgr_refresh(b, 0);
+        return BmAnswer;
+    }
     if (opcode == TB710FU_BATTMGR_OP_USB_SET) {
         if (!b->limit_in_flight || length < 24 || le32(data + 12) != 5) {b->ignored++; return BmIgnored;}
         b->limit_result = (int32_t)le32(data + 20);

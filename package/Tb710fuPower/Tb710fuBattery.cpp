@@ -515,6 +515,9 @@ public:
         tb710fu_battmgr_init(&bm);
         uint32_t ma = 0;
         if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
+        uint32_t chgMa = 4500;
+        (void)PE_parse_boot_argn("chg-ma", &chgMa, sizeof chgMa);
+        bm.chg_limit_ua = chgMa > 11000 ? 11000000u : chgMa * 1000u;
         sdpLimit = bm.sdp_limit_ua;
         uint32_t enableUcsi = 1;
         PE_parse_boot_argn("tb710fu-ucsi", &enableUcsi, sizeof enableUcsi);
@@ -573,8 +576,8 @@ extern "C" void tb710fu_battery_report(void)
            sample.cycle, (unsigned long long)(ageNs / 1000000),
            hasSampleFields(sample.valid, 1u << BmUsbOnline) ? s.external : -1,
            hasSampleFields(sample.valid, (1u << BmUsbOnline) | (1u << BmStatus)) ? s.charging : -1);
-    printf("TB710FU power: adapter_type=%d source_w=%d usb_max_ua=%d usb_limit_ua=%d pd_verified=%d input_suspended=%d\n",
-           s.adapter_type, s.source_watts, s.usb_max_ua, s.usb_limit_ua, s.pd_verified, s.input_suspended);
+    printf("TB710FU power: adapter_type=%d source_w=%d usb_max_ua=%d usb_limit_ua=%d ctrl_lim_ua=%d pd_verified=%d input_suspended=%d\n",
+           s.adapter_type, s.source_watts, s.usb_max_ua, s.usb_limit_ua, s.ctrl_limit_ua, s.pd_verified, s.input_suspended);
     if (hasSampleFields(sample.valid, (1u << BmPresent) | (1u << BmVoltage) | (1u << BmCurrent)) &&
         s.present && s.voltage_mv > 0) {
         printf("TB710FU power: battery_mv=%d battery_ma=%d battery_mw=%lld (negative=discharge)\n",

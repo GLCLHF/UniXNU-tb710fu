@@ -42,6 +42,7 @@ extern "C" {
 #define TB710FU_BATTMGR_OP_REQUEST_NOTIFICATION 0x04u
 #define TB710FU_BATTMGR_OP_NOTIFICATION 0x07u
 #define TB710FU_BATTMGR_OP_BATTERY_GET 0x30u
+#define TB710FU_BATTMGR_OP_BATTERY_SET 0x31u
 #define TB710FU_BATTMGR_OP_USB_GET 0x32u
 #define TB710FU_BATTMGR_OP_USB_SET 0x33u
 #define TB710FU_BATTMGR_OP_BOARD_GET 0x50u
@@ -70,6 +71,9 @@ typedef struct {
     int32_t limit_port;
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
     int32_t limit_result;
+    /* Battery charge-current thermal mitigation cap (BATT_CHG_CTRL_LIM, uA; 0 leaves firmware uncapped). */
+    uint32_t chg_limit_ua, chg_due, chg_in_flight, chg_tries, chg_sets;
+    int32_t chg_result;
 } Tb710fuBattmgr;
 
 /* What a power source shows. Temperatures are hundredths of a degree Celsius, as the firmware reports them. The
