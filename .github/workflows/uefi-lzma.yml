@@ -51,7 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm build-essential uuid-dev mtools device-tree-compiler nasm acpica-tools python3-is-python3
+          sudo apt-get install -y clang lld llvm build-essential uuid-dev mtools device-tree-compiler nasm acpica-tools python-is-python3
       - name: Build LZMA-capable firmware and verify nested modules
         env:
           GITHUB_TOKEN: ${{ github.token }}
