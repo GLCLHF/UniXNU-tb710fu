@@ -48,6 +48,8 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSerialize.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>

@@ -22,6 +22,9 @@
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSSymbol.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <kern/clock.h>
@@ -284,8 +287,9 @@ int readCpuTsensDeciC(int domTemp[kDomains] = nullptr) {
     const int tD2    = readTsensBankMaxDeciC(gCpuTsens1.va, 1u, 3u);
     const int tD0    = readTsensBankMaxDeciC(gCpuTsens1.va, 4u, 5u);
     int cpuMax = tCpuss;
-    for (int v : {tD0, tD1, tD2, tD3}) {
-        if (v > cpuMax) cpuMax = v;
+    const int domVals[kDomains] = {tD0, tD1, tD2, tD3};
+    for (unsigned d = 0; d < kDomains; ++d) {
+        if (domVals[d] > cpuMax) cpuMax = domVals[d];
     }
     const int fallback = (cpuMax > 0) ? cpuMax : tb710fu_a750_temp_deci_c();
     if (domTemp) {

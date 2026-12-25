@@ -419,8 +419,10 @@ class Tb710fuBattery : public IOPMPowerSource {
             const int extVal = s.external ? 1 : 0;
             if (rootAcSent != extVal) {
                 if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
-                    root->receivePowerNotification(extVal ? (kIOPMSetACAdaptorConnected | kIOPMSetValue)
-                                                          : kIOPMSetACAdaptorConnected);
+                    // IOPMPrivate.h: kIOPMSetValue = (1<<16), kIOPMSetACAdaptorConnected = (1<<18)
+                    constexpr UInt32 kAcNotify = (1u << 18);
+                    constexpr UInt32 kSetVal   = (1u << 16);
+                    root->receivePowerNotification(extVal ? (kAcNotify | kSetVal) : kAcNotify);
                     rootAcSent = extVal;
                 }
             }
