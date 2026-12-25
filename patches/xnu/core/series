@@ -31,3 +31,6 @@
 0031-tb710fu-sysctl-cache-crypto.patch
 0032-tb710fu-macos-jetsam-swap-policy.patch
 0033-tb710fu-wired-vm-pressure.patch
+0034-tb710fu-clock-frequency-info.patch
+0035-tb710fu-ktrace-bg-policy.patch
+0036-tb710fu-swap-compaction-tuning.patch

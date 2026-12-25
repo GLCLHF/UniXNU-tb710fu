@@ -20,6 +20,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
@@ -273,11 +274,27 @@ int readTsensBankMaxDeciC(uintptr_t va, unsigned firstSensor, unsigned lastSenso
     return maxDeciC;
 }
 
-int readCpuTsensDeciC() {
-    const int t0 = readTsensBankMaxDeciC(gCpuTsens0.va, 1u, 14u);
-    const int t1 = readTsensBankMaxDeciC(gCpuTsens1.va, 1u, 5u);
-    const int cpuMax = (t0 > t1) ? t0 : t1;
-    return (cpuMax > 0) ? cpuMax : tb710fu_a750_temp_deci_c();
+int readCpuTsensDeciC(int domTemp[kDomains] = nullptr) {
+    // Stock TB710FU DT mapping:
+    //   tsens0[1..4]=cpuss, tsens0[5..10]=d3(A720-hi), tsens0[11..14]=d1(A720-lo)
+    //   tsens1[1..3]=d2(X4 Prime), tsens1[4..5]=d0(A520)
+    const int tCpuss = readTsensBankMaxDeciC(gCpuTsens0.va, 1u, 4u);
+    const int tD3    = readTsensBankMaxDeciC(gCpuTsens0.va, 5u, 10u);
+    const int tD1    = readTsensBankMaxDeciC(gCpuTsens0.va, 11u, 14u);
+    const int tD2    = readTsensBankMaxDeciC(gCpuTsens1.va, 1u, 3u);
+    const int tD0    = readTsensBankMaxDeciC(gCpuTsens1.va, 4u, 5u);
+    int cpuMax = tCpuss;
+    for (int v : {tD0, tD1, tD2, tD3}) {
+        if (v > cpuMax) cpuMax = v;
+    }
+    const int fallback = (cpuMax > 0) ? cpuMax : tb710fu_a750_temp_deci_c();
+    if (domTemp) {
+        const int raw[kDomains] = {tD0, tD1, tD2, tD3};
+        for (unsigned d = 0; d < kDomains; ++d) {
+            domTemp[d] = (raw[d] > 0) ? raw[d] : fallback;
+        }
+    }
+    return fallback;
 }
 
 // SM8650 LLCC CPUSS (SCID 1, 5120 KiB, priority 1, bonus_ways 0xffffff, activate_on_init).
@@ -879,6 +896,21 @@ void initEnabledWindows(bool applyStaticVote) {
             setDomainLevel(d, gLevels[d].count - 1);
         }
     }
+    uint32_t initMinKHz = UINT32_MAX, initMaxKHz = 0, initCurKHz = 0;
+    for (unsigned d = 0; d < kDomains; ++d) {
+        if (gDomain[d].minKHz && gDomain[d].minKHz < initMinKHz) initMinKHz = gDomain[d].minKHz;
+        if (gDomain[d].maxKHz > initMaxKHz) initMaxKHz = gDomain[d].maxKHz;
+        if (gDomain[d].votedKHz > initCurKHz) initCurKHz = gDomain[d].votedKHz;
+    }
+    if (initMaxKHz) {
+        const uint64_t curHz = static_cast<uint64_t>(initCurKHz ? initCurKHz : initMaxKHz) * 1000ULL;
+        gPEClockFrequencyInfo.cpu_frequency_min_hz =
+            static_cast<uint64_t>(initMinKHz < UINT32_MAX ? initMinKHz : initMaxKHz) * 1000ULL;
+        gPEClockFrequencyInfo.cpu_frequency_max_hz = static_cast<uint64_t>(initMaxKHz) * 1000ULL;
+        gPEClockFrequencyInfo.cpu_frequency_hz     = curHz;
+        gPEClockFrequencyInfo.cpu_clock_rate_hz =
+            curHz < 0x100000000ULL ? static_cast<unsigned long>(curHz) : 0xffffffffUL;
+    }
     if (gL3.va && (rd32(gL3.va, kRegEnable) & 1)) {
         if (!gL3.usableRows) {
             buildLevels(gL3, gL3Levels, false);
@@ -900,6 +932,68 @@ static inline uint32_t computeCpuThermalTaperPm(int cpuTemp, int warmTemp, int h
     return static_cast<uint32_t>((cpuTemp - taperStart) * 1000 / (taperEnd - taperStart));
 }
 
+struct PmThermReporter {
+    int32_t lastSpeedLimit = -1;
+    int32_t lastThermLevel = -1;
+    int32_t lastPerfWarn = -1;
+    uint64_t sinceUpdateNs = 0;
+
+    void update(uint64_t elapsedNs, int cpuTemp, uint32_t taperPm, uint32_t speedLimitPct) {
+        sinceUpdateNs += elapsedNs;
+        uint32_t qSpeed = ((speedLimitPct + 2u) / 5u) * 5u;
+        if (qSpeed > 100u) qSpeed = 100u;
+        if (qSpeed < 20u) qSpeed = 20u;
+        const uint32_t thermLevel = (cpuTemp >= 1030) ? static_cast<uint32_t>(kIOPMThermalLevelWarning)
+                                  : ((taperPm >= 1000u) ? static_cast<uint32_t>(kIOPMThermalLevelDanger)
+                                                        : static_cast<uint32_t>(kIOPMThermalLevelNormal));
+        const uint32_t perfWarn = (qSpeed < 100u) ? 100u : 0u;
+
+        const bool first = (lastSpeedLimit < 0);
+        const bool changed = (static_cast<int32_t>(qSpeed) != lastSpeedLimit) ||
+                             (static_cast<int32_t>(thermLevel) != lastThermLevel) ||
+                             (static_cast<int32_t>(perfWarn) != lastPerfWarn);
+        if (!first && (!changed || sinceUpdateNs < 1000000000ull)) return;
+
+        IOPMrootDomain *root = IOService::getPMRootDomain();
+        if (!root) return;
+        sinceUpdateNs = 0;
+
+        if (static_cast<int32_t>(thermLevel) != lastThermLevel) {
+            if (const OSSymbol *sym = OSSymbol::withCString(kIOPMThermalLevelWarningKey)) {
+                root->systemPowerEventOccurred(sym, thermLevel);
+                sym->release();
+                lastThermLevel = static_cast<int32_t>(thermLevel);
+            }
+        }
+        if (static_cast<int32_t>(perfWarn) != lastPerfWarn) {
+            if (const OSSymbol *sym = OSSymbol::withCString("Performance_Warning")) {
+                root->systemPowerEventOccurred(sym, perfWarn);
+                sym->release();
+                lastPerfWarn = static_cast<int32_t>(perfWarn);
+            }
+        }
+        if (static_cast<int32_t>(qSpeed) != lastSpeedLimit) {
+            OSDictionary *dict = OSDictionary::withCapacity(3);
+            OSNumber *nSpeed = OSNumber::withNumber(qSpeed, 32);
+            OSNumber *nCpus  = OSNumber::withNumber(static_cast<uint32_t>(kCpus), 32);
+            OSNumber *nSched = OSNumber::withNumber(100u, 32);
+            const OSSymbol *sym = OSSymbol::withCString(kIOPMCPUPowerLimitsKey);
+            if (dict && nSpeed && nCpus && nSched && sym) {
+                dict->setObject(kIOPMCPUPowerLimitProcessorSpeedKey, nSpeed);
+                dict->setObject(kIOPMCPUPowerLimitProcessorCountKey, nCpus);
+                dict->setObject(kIOPMCPUPowerLimitSchedulerTimeKey, nSched);
+                root->systemPowerEventOccurred(sym, dict);
+                lastSpeedLimit = static_cast<int32_t>(qSpeed);
+            }
+            if (sym) sym->release();
+            if (nSched) nSched->release();
+            if (nCpus) nCpus->release();
+            if (nSpeed) nSpeed->release();
+            if (dict) dict->release();
+        }
+    }
+};
+
 void governorThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "tb710fu-cpufreq");
     unsigned peerEnabled = 1;
@@ -911,6 +1005,7 @@ void governorThread(void *, wait_result_t) {
     registerPerfControl();
     bool advertised = false;
     uint64_t lastIdle[kCpus] = {};
+    PmThermReporter pmTherm = {};
     uint64_t lastT = mach_absolute_time();
     for (unsigned c = 0; c < kCpus; ++c) {
         lastIdle[c] = tb710fu_cpu_idle_mach(static_cast<int>(c));
@@ -1042,11 +1137,9 @@ void governorThread(void *, wait_result_t) {
         uint64_t maxPBusy = 0;
         const bool peerReady = peerEnabled && hotDomain && !highFps && !screenOff &&
                                mode != TbPower::Saver && tb710fu_a750_cpu_peer_ready(t, peerMaxAge);
-        const int cpuTemp = readCpuTsensDeciC();
+        int domTemp[kDomains] = {};
+        const int cpuTemp = readCpuTsensDeciC(domTemp);
         const auto &thermalPol = TbPower::thermalPolicy(mode);
-        // Mode-aware SM8650 smooth linear thermal envelope driven by CPU TSENS
-        // (tsens0+tsens1), decoupled from GPU die temp:
-        // Saver: 78..87C, Balanced: 84..92C, Performance: 85..93C.
         static constexpr uint32_t kHotCapKHz[kDomains] = {
             1689600u, 2323200u, 2553600u, 2323200u
         };
@@ -1054,6 +1147,8 @@ void governorThread(void *, wait_result_t) {
             computeCpuThermalTaperPm(cpuTemp, thermalPol.cpuWarmTemp, thermalPol.cpuHotTemp);
         const unsigned downHold = screenOff ? 1u : ((mode == TbPower::Performance && fastPoll) ? 12u : (fastPoll ? 7u : 3u));
         unsigned newlyReady = 0;
+        uint32_t peakVotedKHz = 0;
+        uint32_t minSpeedLimitPct = 100u;
         IOLockLock(gLock);
         for (unsigned d = 0; d < kDomains; ++d) {
             gCurBusyPm[d] = static_cast<uint32_t>(busy[d]);
@@ -1121,9 +1216,16 @@ void governorThread(void *, wait_result_t) {
             };
             const uint32_t maxKHz = l.khz[l.count - 1];
             uint32_t cap = maxKHz;
-            if (thermalTaperPm > 0u && maxKHz > kHotCapKHz[d]) {
+            const int effDomTemp = (domTemp[d] > cpuTemp - 60) ? domTemp[d] : (cpuTemp - 60);
+            const uint32_t domTaperPm =
+                computeCpuThermalTaperPm(effDomTemp, thermalPol.cpuWarmTemp, thermalPol.cpuHotTemp);
+            if (domTaperPm > 0u && maxKHz > kHotCapKHz[d]) {
                 cap = maxKHz - static_cast<uint32_t>(
-                                   static_cast<uint64_t>(maxKHz - kHotCapKHz[d]) * thermalTaperPm / 1000u);
+                                   static_cast<uint64_t>(maxKHz - kHotCapKHz[d]) * domTaperPm / 1000u);
+            }
+            if (d > 0 && maxKHz > 0u) {
+                const uint32_t pct = static_cast<uint32_t>((static_cast<uint64_t>(cap) * 100u) / maxKHz);
+                if (pct < minSpeedLimitPct) minSpeedLimitPct = pct;
             }
             if (mode == TbPower::Saver && cap > TbPower::saverCapKHz[d]) cap = TbPower::saverCapKHz[d];
             if (screenOff && cap > kScreenOffCapKHz[d]) cap = kScreenOffCapKHz[d];
@@ -1264,7 +1366,14 @@ void governorThread(void *, wait_result_t) {
             }
             winNs = 0;
         }
+        for (unsigned d = 0; d < kDomains; ++d) {
+            if (gDomain[d].votedKHz > peakVotedKHz) peakVotedKHz = gDomain[d].votedKHz;
+        }
+        if (peakVotedKHz) {
+            gPEClockFrequencyInfo.cpu_frequency_hz = static_cast<uint64_t>(peakVotedKHz) * 1000ULL;
+        }
         IOLockUnlock(gLock);
+        pmTherm.update(ns, cpuTemp, thermalTaperPm, minSpeedLimitPct);
 
         if (newlyReady) {
             deferred &= ~newlyReady;

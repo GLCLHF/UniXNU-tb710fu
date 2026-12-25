@@ -1,0 +1,34 @@
+Subject: [PATCH] tb710fu: stop in-RAM major compaction spin and keep 60% proactive swap watermark on 9.6 GiB
+
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 94f31d1..eb1f5c3 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -1013,9 +1013,6 @@ vm_compressor_init(void)
+ 	printf("vm: Demand swap-in transient I/O priority %s\n",
+ 	    vm_swapin_iotier_boost_enabled ? "enabled" : "disabled");
+ #if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
+-	if (max_mem > (8ULL * 1024ULL * 1024ULL * 1024ULL)) {
+-		vm_swap_high_pct = 75;
+-	}
+ 	uint32_t swap_high_pct = vm_swap_high_pct;
+ 	if (PE_parse_boot_argn("vm_swap_high_pct", &swap_high_pct, sizeof(swap_high_pct))) {
+ 		if (swap_high_pct < 30) {
+@@ -4117,10 +4114,17 @@ vm_compressor_compact_and_swap(boolean_t flush_all)
+ 	 * always re-process major segments when the system is nearly out of segments
+ 	 * and the overall pool is fragmented.
+ 	 */
++#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++	if ((VM_CONFIG_SWAP_IS_ACTIVE && (vm_compressor_swapout_conditions_met() || flush_all)) ||
++	    (vm_compressor_segments_nearing_limit() && vm_compressor_needs_to_major_compact())) {
++		vm_compressor_process_major_segments();
++	}
++#else
+ 	if (VM_CONFIG_SWAP_IS_ACTIVE || (vm_compressor_segments_nearing_limit() &&
+ 	    vm_compressor_needs_to_major_compact())) {
+ 		vm_compressor_process_major_segments();
+ 	}
++#endif
+ #endif /* __arm64__ */
+ 
+ 	/*

@@ -48,6 +48,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <libkern/c++/OSSerialize.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
@@ -348,7 +349,7 @@ int32_t gScmInit = -1, gScmAvail = -1, gScmAperture = -1;
 uint32_t gScmApertureSupported = 0;
 uint32_t gCoherenceStage = 0;
 uint32_t gCoherenceCounts[2][3] = {};
-uint32_t gDcvsState = 0, gDcvsPeakMHz = 0, gDcvsBusy = 0;
+uint32_t gDcvsState = 0, gDcvsPeakMHz = 0, gDcvsBusy = 0, gGpuRecoveryCount = 0;
 uint64_t gDcvsDisplayWaitMach = 0;
 int gDcvsTempDeciC = 0;
 TbPower::CpuPeerThermal gDcvsPeerThermal = {};
@@ -1690,6 +1691,7 @@ void gpuInterruptHandler(void *cookie)
 
 IOReturn gpuRestartHandler(void *, NativeAdrenoRing *ring, uint32_t completed)
 {
+    __atomic_add_fetch(&gGpuRecoveryCount, 1u, __ATOMIC_RELAXED);
     if (ring != &gCpRing || !hfiHealthy() || __atomic_load_n(&gSmmuGlobalFault, __ATOMIC_ACQUIRE))
         return kIOReturnNotReady;
     auto &io = gGmuDevice.io;
@@ -1953,6 +1955,33 @@ void dcvsWorker(void *, wait_result_t)
 }
 
 // ---- Stage 13: Publish NativeAdrenoGpu + AGXAccelerator ----
+static bool serializePerformanceStatistics(void *, void *, OSSerialize *serializer)
+{
+    OSDictionary *dict = OSDictionary::withCapacity(8);
+    if (!dict) return false;
+    auto put = [dict](const char *key, uint64_t val, unsigned bits) {
+        if (OSNumber *n = OSNumber::withNumber(val, bits)) {
+            dict->setObject(key, n);
+            n->release();
+        }
+    };
+    const uint32_t busy = __atomic_load_n(&gDcvsBusy, __ATOMIC_RELAXED);
+    const uint32_t util = busy > 100u ? 100u : busy;
+    const uint64_t boBytes  = static_cast<uint64_t>(__atomic_load_n(&native_adreno_bo_memory[4], __ATOMIC_RELAXED)) << 20;
+    const uint64_t impBytes = static_cast<uint64_t>(__atomic_load_n(&native_adreno_import_memory[1], __ATOMIC_RELAXED)) << 10;
+    const uint64_t inUse    = boBytes + impBytes;
+    put("Device Utilization %", util, 32);
+    put("Renderer Utilization %", util, 32);
+    put("Tiler Utilization %", util, 32);
+    put("In use system memory", inUse, 64);
+    put("Alloc system memory", inUse, 64);
+    put("In use system memory (driver)", boBytes, 64);
+    put("recoveryCount", __atomic_load_n(&gGpuRecoveryCount, __ATOMIC_RELAXED), 32);
+    const bool ok = dict->serialize(serializer);
+    dict->release();
+    return ok;
+}
+
 IOReturn stagePublishGraphics()
 {
     auto *vm = NativeAdrenoGpuContextVm();
@@ -1984,11 +2013,18 @@ IOReturn stagePublishGraphics()
 
     IOService *accel = native_adreno_accelerator_allocate();
     if (!accel || !accel->init() ||
+        !accel->setProperty("IOMatchCategory", "IOAccelerator") ||
+        !accel->setProperty("model", "Qualcomm Adreno 750") ||
+        !accel->setProperty("gpu-core-count", 6u, 32) ||
         !accel->setProperty("MetalPluginName", "NativeAdrenoMetal") ||
         !accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice") ||
         !accel->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer")) {
         OSSafeReleaseNULL(accel);
         return kIOReturnNoResources;
+    }
+    if (OSSerializer *ps = OSSerializer::forTarget(nullptr, serializePerformanceStatistics)) {
+        accel->setProperty("PerformanceStatistics", ps);
+        ps->release();
     }
 
     IOReturn kr = gSubmit.attach(vm, &gCpRing);
@@ -2012,7 +2048,24 @@ IOReturn stagePublishGraphics()
         accel->release();
         return kr ? kr : kIOReturnNotReady;
     }
-    if (!accel->attach(platform)) { accel->release(); return kIOReturnNotAttached; }
+    IOService *gpuNode = new IOService;
+    if (!gpuNode || !gpuNode->init()) {
+        OSSafeReleaseNULL(gpuNode);
+        accel->release();
+        return kIOReturnNoResources;
+    }
+    gpuNode->setName("sgx");
+    if (!gpuNode->attach(platform)) {
+        gpuNode->release();
+        accel->release();
+        return kIOReturnNotAttached;
+    }
+    if (!accel->attach(gpuNode)) {
+        gpuNode->detach(platform);
+        gpuNode->release();
+        accel->release();
+        return kIOReturnNotAttached;
+    }
 
     native_adreno_set_restart(gpuRestartHandler, nullptr);
     native_adreno_cp_aperture[0] = gScmApertureSupported;
@@ -2022,19 +2075,24 @@ IOReturn stagePublishGraphics()
                                timerKr == kIOReturnSuccess ? &gTimer : nullptr,
                                &gDeviceInfo, 39u, 36u);
     if (kr != kIOReturnSuccess) {
-        accel->detach(platform);
+        accel->detach(gpuNode);
+        gpuNode->detach(platform);
+        gpuNode->release();
         accel->release();
         return kr;
     }
     gGraphicsLive = true;
     if (cpWrite32(&io, TB_CP_RBBM_INT_CLEAR_CMD, TB_CP_A750_GPU_IRQ_MASK) ||
         cpWrite32(&io, TB_CP_RBBM_INT_0_MASK, TB_CP_A750_GPU_IRQ_MASK) || io.barrier(io.cookie)) {
-        accel->detach(platform);
+        accel->detach(gpuNode);
+        gpuNode->detach(platform);
+        gpuNode->release();
         accel->release();
         gGraphicsLive = false;
         return kIOReturnIOError;
     }
     accel->registerService();
+    gpuNode->registerService();
     gAccelerator = accel;
     __atomic_store_n(&gGpuIrqReady, 1u, __ATOMIC_RELEASE);
 

@@ -21,10 +21,14 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/pwr_mgt/RootDomain.h>
+#endif
 #include <kern/clock.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
@@ -57,7 +61,7 @@ extern "C" {volatile int32_t native_battery_stats[16];}
 extern "C" {volatile int32_t native_battery_raw[10];}
 
 namespace {
-constexpr uint32_t kRequestMs = 2000, kRefreshMs = 15000, kSlowEvery = 10, kRing = 16, kMessage = 560;
+constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560;
 constexpr char kChannel[] = "PMIC_RTR_ADSP_APPS";
 static_assert(kMessage >= QCOM_UCSI_MAX_MESSAGE, "GLINK intents must hold UCSI 2.x");
 
@@ -141,7 +145,13 @@ class Tb710fuBattery : public IOPMPowerSource {
     struct {uint32_t length; uint8_t data[kMessage];} ring[kRing];
     uint32_t ringHead = 0, ringCount = 0;
     volatile uint32_t channelUp = 0, channelChanged = 0, channelLost = 0;
-    bool wasUp = false, published = false;
+    bool wasUp = false, published = false, serialPublished = false;
+    int rootAcSent = -1;
+    struct LastNotified {
+        bool valid;
+        int present, external, charging, fully_charged, warn, critical, percent, adapter_type;
+        uint64_t time_ns;
+    } lastNotified = {};
     uint32_t refreshes = 0;
     Tb710fuBattmgr bm;
     QcomUcsi ucsi = {};
@@ -261,6 +271,12 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (symbol) setPSProperty(symbol, value ? kOSBooleanTrue : kOSBooleanFalse);
         OSSafeReleaseNULL(symbol);
     }
+    void string(const char *key, const char *value) {
+        const OSSymbol *symbol = OSSymbol::withCString(key);
+        OSString *str = OSString::withCString(value);
+        if (symbol && str) setPSProperty(symbol, str);
+        OSSafeReleaseNULL(str); OSSafeReleaseNULL(symbol);
+    }
     void recordRaw() {
         static const int fields[7] = {BmCapacity, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmTemperature, BmCurrent};
         for (unsigned i = 0; i < 7; ++i) native_battery_raw[i] = (bm.valid >> fields[i]) & 1 ? bm.value[fields[i]] : -999999;
@@ -285,6 +301,8 @@ class Tb710fuBattery : public IOPMPowerSource {
             flag("AppleRawExternalConnected", s.external);
         }
         if (s.external_known && s.status_known) setIsCharging(s.charging);
+        const bool atWarn = s.present && s.external_known && !s.external && s.charge_known && s.percent <= 10;
+        setAtWarnLevel(atWarn);
         setAtCriticalLevel(s.critical);
         setCurrentCapacity((unsigned)s.percent);
         setMaxCapacity(100);
@@ -293,6 +311,27 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (s.cycles > 0) setCycleCount((unsigned)s.cycles);
         setTimeRemaining(s.charging ? (s.time_to_full_min >= 0 ? s.time_to_full_min : 0xffff)
                                     : (s.time_to_empty_min >= 0 ? s.time_to_empty_min : 0xffff));
+        const int adapterMa = s.usb_max_ua > 0 ? s.usb_max_ua / 1000 : s.adapter_ma;
+        const int adapterWatts = s.external
+            ? (int)(((int64_t)s.adapter_mv * adapterMa + 500000) / 1000000)
+            : 0;
+        setAdapterInfo(s.external ? (adapterWatts > 0 ? adapterWatts : 1) : 0);
+        if (!serialPublished) {
+            if (const OSSymbol *ser = OSSymbol::withCString("TB710FU-BAT-0001")) {
+                setSerial(const_cast<OSSymbol *>(ser));
+                ser->release();
+                serialPublished = true;
+            }
+        }
+        int maxCapPct = 0;
+        if (s.full_mah > 0 && s.design_mah > 0) {
+            maxCapPct = (int)(((int64_t)s.full_mah * 100 + s.design_mah / 2) / s.design_mah);
+            if (maxCapPct < 1) maxCapPct = 1;
+            if (maxCapPct > 100) maxCapPct = 100;
+        }
+        string(kIOPMPSBatteryHealthKey, (maxCapPct > 0 && maxCapPct < 80) ? "Check Battery" : "Good");
+        number("PermanentFailureStatus", 0);
+        if (maxCapPct > 0) number("MaximumCapacityPercent", maxCapPct);
         if (s.external_known && s.status_known) flag("FullyCharged", s.fully_charged);
         number("InstantAmperage", s.current_ma);
         setProperty("Tb710fuPowerCycle", bm.cycles_done, 32);
@@ -318,6 +357,7 @@ class Tb710fuBattery : public IOPMPowerSource {
             if (s.design_mah > 0) putNum("DesignCapacity", s.design_mah);
             if (s.full_mah > 0) { putNum("NominalChargeCapacity", s.full_mah); putNum("FullChargeCapacity", s.full_mah); }
             putNum("CycleCount", s.cycles > 0 ? s.cycles : 0);
+            putNum("PermanentFailureStatus", 0);
             putNum("StateOfCharge", s.percent);
             const OSSymbol *key = OSSymbol::withCString("BatteryData");
             if (key) setPSProperty(key, bdata);
@@ -352,14 +392,18 @@ class Tb710fuBattery : public IOPMPowerSource {
             OSNumber *fam = OSNumber::withNumber((unsigned long long)family, 32);
             if (fam) {adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, fam); fam->release();}
             if (s.external) {
-                // Instantaneous input draw cannot establish the adapter's rated wattage.
-                OSNumber *mv = OSNumber::withNumber((unsigned long long)s.adapter_mv, 32),
-                         *ma = OSNumber::withNumber((unsigned long long)(s.usb_max_ua > 0 ? s.usb_max_ua / 1000 : s.adapter_ma), 32);
+                OSNumber *w  = OSNumber::withNumber((unsigned long long)(adapterWatts > 0 ? adapterWatts : 1), 32);
+                OSNumber *mv = OSNumber::withNumber((unsigned long long)s.adapter_mv, 32);
+                OSNumber *ma = OSNumber::withNumber((unsigned long long)adapterMa, 32);
+                if (w)  {adapter->setObject(kIOPMPSAdapterDetailsWattsKey, w); w->release();}
                 if (mv) {adapter->setObject(kIOPMPSAdapterDetailsVoltage, mv); mv->release();}
                 if (ma) {adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, ma); ma->release();}
             }
             const OSSymbol *key = OSSymbol::withCString(kIOPMPSAdapterDetailsKey);
-            if (key) setPSProperty(key, adapter);
+            if (key) {
+                if (s.external) setPSProperty(key, adapter);
+                else removeProperty(key);
+            }
             OSSafeReleaseNULL(key);
             adapter->release();
         }
@@ -370,6 +414,18 @@ class Tb710fuBattery : public IOPMPowerSource {
         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
         recordRaw();
         tb710fu_smc_update(s.present, s.external_known && s.external, s.voltage_mv);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (s.external_known) {
+            const int extVal = s.external ? 1 : 0;
+            if (rootAcSent != extVal) {
+                if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+                    root->receivePowerNotification(extVal ? (kIOPMSetACAdaptorConnected | kIOPMSetValue)
+                                                          : kIOPMSetACAdaptorConnected);
+                    rootAcSent = extVal;
+                }
+            }
+        }
+#endif
         if (!published && !s.charge_known) return;  // no charge reading yet: 0 % would read as an empty battery
         if (!published) {
             // The properties are in place before anyone finds the service.
@@ -379,7 +435,23 @@ class Tb710fuBattery : public IOPMPowerSource {
             printf("TB710FU battery: published %d%% %d mV %d mA charging=%d\n",
                    s.percent, s.voltage_mv, s.current_ma, s.charging);
         }
-        updateStatus();
+        uint64_t nowNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+        const bool changed = !lastNotified.valid ||
+            lastNotified.present != s.present ||
+            lastNotified.external != s.external ||
+            lastNotified.charging != s.charging ||
+            lastNotified.fully_charged != s.fully_charged ||
+            lastNotified.warn != (atWarn ? 1 : 0) ||
+            lastNotified.critical != s.critical ||
+            lastNotified.percent != s.percent ||
+            lastNotified.adapter_type != s.adapter_type ||
+            (nowNs - lastNotified.time_ns) >= 60000000000ULL;
+        if (changed) {
+            lastNotified = {true, s.present, s.external, s.charging, s.fully_charged,
+                            atWarn ? 1 : 0, s.critical, s.percent, s.adapter_type, nowNs};
+            updateStatus();
+        }
     }
     void counters() {
         native_battery_stats[6] = (int32_t)bm.cycles_done;

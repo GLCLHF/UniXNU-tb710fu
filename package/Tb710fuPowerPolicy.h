@@ -53,12 +53,12 @@ struct ThermalPolicy {
 };
 
 constexpr ThermalPolicy thermalPolicies[] = {
-    // Balanced (0): moderate envelope, matches conservative 84/91/86 C profile
-    {840, 910, 860, 935, 6u, 4u, 880, 920},
+    // Balanced (0): GPU 84/91/86 C; SM8650 CPU die TSENS sits 8-12 C hotter than GPU (DT trip 108 C)
+    {840, 910, 860, 935, 6u, 4u, 920, 980},
     // Saver (1): cooler envelope for lower skin temp & battery preservation
-    {780, 860, 810, 935, 4u, 3u, 820, 870},
-    // Performance (2): sustained high-FPS gaming envelope (verified pl287 MCPE)
-    {850, 925, 885, 935, 6u, 5u, 890, 930},
+    {780, 860, 810, 935, 4u, 3u, 860, 920},
+    // Performance (2): sustained high-FPS gaming envelope
+    {850, 925, 885, 935, 6u, 5u, 940, 1000},
 };
 
 constexpr const ThermalPolicy &thermalPolicy(int mode) {

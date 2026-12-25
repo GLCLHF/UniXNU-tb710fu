@@ -81,6 +81,7 @@ enum {
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
   kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
   kAbortScan = 382, kBeaconScanCache = 390,
+  kMcs = 57, kVirtualIfState = 503, kDeviceTypeInDhcpAllow = 552, kProtocolCleanupComplete = 560, kConnectionId = 563,
 };
 // The scan request's type field (offset 0x34): 3 asks for the results already held; the framework reads them at once, without waiting
 // for the scan-done event.
@@ -202,7 +203,12 @@ void post_event(uint32_t code, const void *payload, size_t length) {
   msg.dv[0].data_length = sizeof name; msg.dv[0].data_ptr = name;
   msg.dv[1].data_length = static_cast<uint32_t>(length); msg.dv[1].data_ptr = const_cast<void *>(payload);
   const int error = sheng_kev_post(&msg);
-  if (code != kEvScanDone || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
+  static unsigned scanCacheLogged;
+  const bool quiet = (code == kEvScanDone) || (code == kEvScanCacheUpdated && scanCacheLogged >= 8);
+  if (!quiet || error) {
+    if (code == kEvScanCacheUpdated) ++scanCacheLogged;
+    log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
+  }
 }
 unsigned gDriverAvailableScans;
 void post_driver_available(bool available) {
@@ -277,10 +283,23 @@ void visible_status(nw_wifi_status &st) {
 }
 
 // ---- what the module tells us ----
-void publish_scan_done() {
+thread_call_t gCachedScan, gScanCacheNotify;
+void scan_cache_notify(thread_call_param_t, thread_call_param_t) {
+  if (!gPower || __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != ScanIdle || nw_wifi_bss_count() <= 0) return;
+  post_event(kEvScanCacheUpdated, nullptr, 0);
+}
+void publish_scan_done(bool cacheUpdated) {
   gScanCursor = 0; gBeaconScanCursor = 0;
   post_event(kEvScanDone, nullptr, 0);
-  post_event(kEvScanCacheUpdated, nullptr, 0);
+  if (cacheUpdated && gPower && nw_wifi_bss_count() > 0) {
+    if (!gScanCacheNotify) gScanCacheNotify = thread_call_allocate(scan_cache_notify, nullptr);
+    if (gScanCacheNotify) {
+      uint64_t at; clock_interval_to_deadline(100, kMillisecondScale, &at);
+      thread_call_enter_delayed(gScanCacheNotify, at);
+    } else {
+      post_event(kEvScanCacheUpdated, nullptr, 0);
+    }
+  }
   nw_wifi_status st; nw_wifi_status_get(&st);
   if (gPower && st.state < NW_STA_AUTH && gDriverAvailableScans < 3) {
     ++gDriverAvailableScans;
@@ -288,18 +307,17 @@ void publish_scan_done() {
   }
 }
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
-thread_call_t gCachedScan;
 void on_scan_done() {
   // A driver-initiated scan can finish without a pending menu request.
   // When a cached response is already scheduled it will use the new snapshot.
   unsigned expected = ScanRadio;
   if (__atomic_compare_exchange_n(&gScanning, &expected, ScanIdle, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
-      || expected == ScanIdle) publish_scan_done();
+      || expected == ScanIdle) publish_scan_done(true);
 }
 void cached_scan_done(thread_call_param_t, thread_call_param_t) {
   unsigned expected = ScanCached;
   if (__atomic_compare_exchange_n(&gScanning, &expected, ScanIdle, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-    publish_scan_done();
+    publish_scan_done(false);
 }
 void on_connect_done(int result) {
   if (!gPower || gLinkSuppressed) {
@@ -655,10 +673,12 @@ int apple80211(bool set, apple80211req &rq) {
         nw_wifi_status current; nw_wifi_status_get(&current);
         if (current.state >= NW_STA_AUTH || nw_wifi_disconnect_pending()) return EBUSY;
       }
-      uint8_t buf[0x80]; if (copy_in(rq, buf, sizeof buf)) return EFAULT;
-      uint32_t ssidLength = 0; const uint8_t *ssid = buf + 20;
-      if (type == kScanReq) memcpy(&ssidLength, buf + 16, 4);
-      uint32_t scanType = 0; if (type == kScanReq) memcpy(&scanType, buf + 0x34, 4);
+      const size_t scanCopyLen = type == kScanReqMultiple ? 0x204u : 0x80u;
+      if (copy_in(rq, out.raw, scanCopyLen)) return EFAULT;
+      uint32_t ssidLength = 0; const uint8_t *ssid = out.raw + 20;
+      uint32_t scanType = 0;
+      if (type == kScanReq) { memcpy(&ssidLength, out.raw + 16, 4); memcpy(&scanType, out.raw + 0x34, 4); }
+      else if (rq.req_len >= 0x204u) { memcpy(&scanType, out.raw + 0x200, 4); }
       { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }
       // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).
       if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
@@ -730,6 +750,7 @@ int apple80211(bool set, apple80211req &rq) {
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
     case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
+    case kVirtualIfState: case kProtocolCleanupComplete: return 0;
     default: return EOPNOTSUPP;
     }
   }
@@ -748,7 +769,7 @@ int apple80211(bool set, apple80211req &rq) {
   case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz
     // and 46: the end of a scan is reported by the scan-done event. The framework's scan (IO80211 26C5035r, Apple80211Scan) waits for
     // that event, up to 20 s, only with this bit; without it the results are read the moment the request returns, before the radio scanned.
-    static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, 46 };
+    static const uint8_t has[] = { 1, 2, 3, 6, 9, 10, 13, 14, 17, 19, 22, 46, 48, 49, 75, 76 };
     for (uint8_t b : has) out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
     return answer_bytes(rq, out.raw, 12); }
   case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12);
@@ -766,6 +787,7 @@ int apple80211(bool set, apple80211req &rq) {
     const uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.signal_dbm) : -95);
     w[0] = 1; w[1] = 1; w[2] = 0; for (int i = 3; i < 13; i++) w[i] = v; return copy_out(rq, w, 13 * 4); }
   case kRate: return answer_value(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10 : 0);
+  case kMcs: return answer_value(rq, 0);
   case kTxPower: return answer_value(rq, 15);
   case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "WCN7850"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256); }
   case kCountryCode: {
@@ -800,6 +822,16 @@ int apple80211(bool set, apple80211req &rq) {
       return copy_out(rq, &out.res, sizeof out.res);
     }
     return ENOENT; }
+  case kChannelsInfo: {
+    const uint32_t hdr[4] = { 1, 0, 0, 0 };
+    return copy_out(rq, hdr, sizeof hdr);
+  }
+  case kDeviceTypeInDhcpAllow:
+    if (!rq.req_len || !rq.req_data) { rq.req_val = 0; return 0; }
+    { const uint32_t allow = 0; return copy_out(rq, &allow, sizeof allow); }
+  case kConnectionId:
+    if (!rq.req_len || !rq.req_data) { rq.req_val = 0; return 0; }
+    { const uint32_t id = st.state == NW_STA_UP ? 1u : 0u; return copy_out(rq, &id, sizeof id); }
   default: return EOPNOTSUPP;
   }
 }
