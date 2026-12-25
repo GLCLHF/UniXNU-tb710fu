@@ -88,7 +88,7 @@ enum { kScanTypeCached = 3 };
 // events
 enum {
   kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4,
-  kEvAssocDone = 9, kEvScanDone = 10, kEvDriverAvailable = 55,
+  kEvAssocDone = 9, kEvScanDone = 10, kEvScanCacheUpdated = 15, kEvDriverAvailable = 55,
 };
 // results of an association, as the framework numbers them
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
@@ -280,6 +280,7 @@ void visible_status(nw_wifi_status &st) {
 void publish_scan_done() {
   gScanCursor = 0; gBeaconScanCursor = 0;
   post_event(kEvScanDone, nullptr, 0);
+  post_event(kEvScanCacheUpdated, nullptr, 0);
   nw_wifi_status st; nw_wifi_status_get(&st);
   if (gPower && st.state < NW_STA_AUTH && gDriverAvailableScans < 3) {
     ++gDriverAvailableScans;
