@@ -26,3 +26,8 @@
 0026-tb710fu-necp-allow-local-network.patch
 0027-tb710fu-psci-idle.patch
 0028-iokit-dt-property-miss-report.patch
+0029-tb710fu-4cluster-topology.patch
+0030-tb710fu-edge-prime-rebalance.patch
+0031-tb710fu-sysctl-cache-crypto.patch
+0032-tb710fu-macos-jetsam-swap-policy.patch
+0033-tb710fu-wired-vm-pressure.patch

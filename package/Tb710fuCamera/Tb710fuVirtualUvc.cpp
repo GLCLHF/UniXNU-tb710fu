@@ -76,7 +76,7 @@ struct __attribute__((packed)) UvcProbeCommit {
 };
 static_assert(sizeof(UvcProbeCommit) == 34, "UVC 1.1 Probe/Commit struct size");
 
-// Standard USB 2.0 Device Descriptor template (idProduct patched per camera: 0x7100 Front, 0x7101 Rear)
+// Standard USB 2.0 Device Descriptor template (idProduct patched per camera: 0x7102 Front, 0x7101 Rear)
 static const uint8_t kDeviceDescTemplate[18] = {
     18,         // bLength
     0x01,       // bDescriptorType = DEVICE
@@ -86,7 +86,7 @@ static const uint8_t kDeviceDescTemplate[18] = {
     0x01,       // bDeviceProtocol = IAD
     64,         // bMaxPacketSize0
     0xEF, 0x17, // idVendor = 0x17EF (Lenovo)
-    0x00, 0x71, // idProduct = 0x7100 (Front) / 0x7101 (Rear)
+    0x02, 0x71, // idProduct = 0x7102 (Front) / 0x7101 (Rear)
     0x00, 0x01, // bcdDevice = 1.00
     1,          // iManufacturer
     2,          // iProduct
@@ -401,11 +401,14 @@ public:
         IOReturn rc = super::HC_CREATE_PORTS();
         if (rc != kIOReturnSuccess) return rc;
 
-        // Rear first (Port 1, PID 0x7101), Front second (Port 2, PID 0x7100) so Front wins LIFO default camera
+        // Front first (Port 1, locationID 0x00100000, PID 0x7102 -> UID "0x10000017ef7102")
+        // and Rear second (Port 2, locationID 0x00200000, PID 0x7101 -> UID "0x20000017ef7101"):
+        // CoreMediaIO sorts ascending by UID and AVFCapture returns [gDevices allValues][0]
+        // (CFStringHash % 3: Front=0 < Rear=1; % 7: 2 < 5; % 13: 2 < 8), so Front wins both.
         uint32_t camsToExpose[kTbCamCount];
         uint32_t nCams = 0;
-        if (tb710fu_camera_is_present(kTbCamRear))  camsToExpose[nCams++] = kTbCamRear;
         if (tb710fu_camera_is_present(kTbCamFront)) camsToExpose[nCams++] = kTbCamFront;
+        if (tb710fu_camera_is_present(kTbCamRear))  camsToExpose[nCams++] = kTbCamRear;
         if (nCams == 0) return kIOReturnSuccess;
         if (nCams > numPorts) nCams = numPorts;
 
@@ -519,7 +522,7 @@ public:
                 const uint8_t dIdx  = uint8_t(s->wValue & 0xffu);
                 if (dType == 0x01) {
                     memcpy(resp, kDeviceDescTemplate, sizeof(kDeviceDescTemplate));
-                    resp[10] = (camIdx == kTbCamFront) ? 0x00u : 0x01u;
+                    resp[10] = (camIdx == kTbCamFront) ? 0x02u : 0x01u;
                     respLen = sizeof(kDeviceDescTemplate);
                 } else if (dType == 0x02) {
                     memcpy(resp, kConfigDesc, sizeof(kConfigDesc));

@@ -1,0 +1,73 @@
+Subject: [PATCH] tb710fu: wired-aware macOS VM pressure levels and critical cache purge
+
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -10767,8 +10767,14 @@
+ 			return TRUE;
+ #endif /* CONFIG_FREEZE */
+ 		}
+ 		return FALSE;
+ 	} else {
++#if XNU_TARGET_OS_OSX && CONFIG_JETSAM
++		if (memorystatus_get_available_page_count() <
++		    memorystatus_get_soft_memlimit_page_shortage_threshold()) {
++			return TRUE;
++		}
++#endif /* XNU_TARGET_OS_OSX && CONFIG_JETSAM */
+ 		return (AVAILABLE_NON_COMPRESSED_MEMORY < VM_PAGE_COMPRESSOR_COMPACT_THRESHOLD) ? 1 : 0;
+ 	}
+ }
+@@ -10779,6 +10785,12 @@
+ 		uint32_t available_pages = memorystatus_get_available_page_count();
+ 		return available_pages < memorystatus_get_critical_page_shortage_threshold();
+ 	} else {
++#if XNU_TARGET_OS_OSX && CONFIG_JETSAM
++		if (memorystatus_get_available_page_count() <
++		    (memorystatus_get_critical_page_shortage_threshold() * 2U)) {
++			return TRUE;
++		}
++#endif /* XNU_TARGET_OS_OSX && CONFIG_JETSAM */
+ 		return vm_compressor_low_on_space() || (AVAILABLE_NON_COMPRESSED_MEMORY < ((12 * VM_PAGE_COMPRESSOR_SWAP_UNTHROTTLE_THRESHOLD) / 10)) ? 1 : 0;
+ 	}
+ }
+@@ -10795,6 +10807,12 @@
+ 		uint32_t target_threshold = (((115 * memorystatus_get_soft_memlimit_page_shortage_threshold()) / 100));
+ 		return available_pages > target_threshold;
+ 	} else {
++#if XNU_TARGET_OS_OSX && CONFIG_JETSAM
++		if (memorystatus_get_available_page_count() <=
++		    ((115U * memorystatus_get_soft_memlimit_page_shortage_threshold()) / 100U)) {
++			return FALSE;
++		}
++#endif /* XNU_TARGET_OS_OSX && CONFIG_JETSAM */
+ 		return (AVAILABLE_NON_COMPRESSED_MEMORY > ((12 * VM_PAGE_COMPRESSOR_COMPACT_THRESHOLD) / 10)) ? 1 : 0;
+ 	}
+ }
+@@ -10807,6 +10825,12 @@
+ 		uint32_t target_threshold = (((115 * memorystatus_get_critical_page_shortage_threshold()) / 100));
+ 		return available_pages > target_threshold;
+ 	} else {
++#if XNU_TARGET_OS_OSX && CONFIG_JETSAM
++		if (memorystatus_get_available_page_count() <=
++		    ((115U * (memorystatus_get_critical_page_shortage_threshold() * 2U)) / 100U)) {
++			return FALSE;
++		}
++#endif /* XNU_TARGET_OS_OSX && CONFIG_JETSAM */
+ 		return (AVAILABLE_NON_COMPRESSED_MEMORY > ((14 * VM_PAGE_COMPRESSOR_SWAP_UNTHROTTLE_THRESHOLD) / 10)) ? 1 : 0;
+ 	}
+ }
+diff --git a/bsd/kern/kern_memorystatus_notify.c b/bsd/kern/kern_memorystatus_notify.c
+--- a/bsd/kern/kern_memorystatus_notify.c
++++ b/bsd/kern/kern_memorystatus_notify.c
+@@ -1285,7 +1285,9 @@
+ SYSCTL_UINT(_kern_memorystatus, OID_AUTO, sustained_pressure_max_pri, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &memstat_sustained_pressure_max_pri, 0, "");
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+-#if CONFIG_JETSAM
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++#define MEMSTAT_PRESSURE_CONFIG_DEFAULT (MEMSTAT_WARNING_KILL_SUSTAINED | MEMSTAT_CRITICAL_PURGE_CACHES)
++#elif CONFIG_JETSAM
+ #define MEMSTAT_PRESSURE_CONFIG_DEFAULT (MEMSTAT_WARNING_KILL_SUSTAINED)
+ #else
+ #define MEMSTAT_PRESSURE_CONFIG_DEFAULT (MEMSTAT_WARNING_KILL_IDLE_THROTTLED | MEMSTAT_CRITICAL_PURGE_CACHES)
