@@ -469,7 +469,12 @@ def build_native_metal_v2(
         "    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);\n"
         "    if (!p0NeedsShadow && !bindBiPlanarYCbCr && planeCount <= 1 &&\n"
         "        !(desc.width == 3200u && desc.height == 2000u)) {\n"
-        "        p0NeedsShadow = YES;\n"
+        "        const char *_pn = getprogname();\n"
+        "        const BOOL _isExcel = (_pn != nullptr && strcmp(_pn, \"Microsoft Excel\") == 0);\n"
+        "        const BOOL _hasNoCopy = (st != nil && st->_liveNoCopyTotalCount.load(std::memory_order_acquire) != 0u);\n"
+        "        if (!_isExcel && !_hasNoCopy) {\n"
+        "            p0NeedsShadow = YES;\n"
+        "        }\n"
         "    }"
     )
     require(_s_old in mm_text, "Missing p0NeedsShadow anchor in NativeAdrenoMetalV2.mm")
