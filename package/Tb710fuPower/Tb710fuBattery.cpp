@@ -74,6 +74,10 @@ struct PowerSample {
 
 IOSimpleLock *gPowerSampleLock;
 PowerSample gPowerSample;
+// Latest valid battery temp in deci-C (0.1 C), or -1 if unknown/stale.
+// Tb710fuBatterySnapshot::temperature is in centi-C (0.01 C, e.g. 3520 = 35.20 C).
+volatile int32_t gBatteryTempDeciC = -1;
+volatile uint64_t gBatteryTempMach = 0;
 
 struct PdTraceEntry {
     uint32_t uptime_s;
@@ -287,8 +291,17 @@ class Tb710fuBattery : public IOPMPowerSource {
     void publish() {
         Tb710fuBatterySnapshot s = {};
         tb710fu_battmgr_snapshot(&bm, &s);
+        const uint64_t sampleMach = mach_absolute_time();
+        if (s.temperature_valid) {
+            const int32_t rounded = (s.temperature >= 0) ? (s.temperature + 5) / 10 : (s.temperature - 5) / 10;
+            __atomic_store_n(&gBatteryTempDeciC, rounded, __ATOMIC_RELAXED);
+            __atomic_store_n(&gBatteryTempMach, sampleMach, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&gBatteryTempMach, 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&gBatteryTempDeciC, -1, __ATOMIC_RELAXED);
+        }
         if (IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE)) {
-            const PowerSample sample = {s, bm.valid, bm.cycles_done, mach_absolute_time()};
+            const PowerSample sample = {s, bm.valid, bm.cycles_done, sampleMach};
             IOSimpleLockLock(lock);
             gPowerSample = sample;
             recordPdTraceLocked(s, ucsi.status_valid ? ucsi.status : 0u, ucsi.status_valid ? ucsi.rdo : 0u);
@@ -482,6 +495,8 @@ class Tb710fuBattery : public IOPMPowerSource {
                 self->reportUcsi();
                 tb710fu_battmgr_init(&self->bm);
                 self->bm.sdp_limit_ua = self->sdpLimit;
+                __atomic_store_n(&gBatteryTempMach, 0ull, __ATOMIC_RELEASE);
+                __atomic_store_n(&gBatteryTempDeciC, -1, __ATOMIC_RELAXED);
                 self->wasUp = false;
             }
             const bool before = self->wasUp;
@@ -507,6 +522,8 @@ class Tb710fuBattery : public IOPMPowerSource {
                 self->request->cancelTimeout();
                 tb710fu_battmgr_init(&self->bm);
                 self->bm.sdp_limit_ua = self->sdpLimit;
+                __atomic_store_n(&gBatteryTempMach, 0ull, __ATOMIC_RELEASE);
+                __atomic_store_n(&gBatteryTempDeciC, -1, __ATOMIC_RELAXED);
                 printf("TB710FU battery: channel down\n");
             }
         }
@@ -609,6 +626,18 @@ OSDefineMetaClassAndStructors(Tb710fuBattery, IOPMPowerSource)
 
 // Called by Macos27Services.cpp before postModLoad (the constructor below is deferred, like the AES class).
 extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuBattery.cpp");
+
+extern "C" int tb710fu_battery_temp_deci_c(void)
+{
+    const uint64_t ts = __atomic_load_n(&gBatteryTempMach, __ATOMIC_ACQUIRE);
+    if (!ts) return -1;
+    const uint64_t now = mach_absolute_time();
+    if (now < ts) return -1;
+    uint64_t ageNs = 0;
+    absolutetime_to_nanoseconds(now - ts, &ageNs);
+    if (ageNs > 180000000000ULL) return -1;
+    return static_cast<int>(__atomic_load_n(&gBatteryTempDeciC, __ATOMIC_RELAXED));
+}
 
 extern "C" void tb710fu_battery_report(void)
 {

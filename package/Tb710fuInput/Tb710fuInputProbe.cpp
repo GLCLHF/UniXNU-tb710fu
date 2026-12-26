@@ -3610,6 +3610,11 @@ extern "C" bool tb710fu_hid_als_ready(void)
     return __atomic_load_n(&gAlsReady, __ATOMIC_ACQUIRE) != 0u;
 }
 
+extern "C" uint32_t tb710fu_hid_als_interval_ms(void)
+{
+    return __atomic_load_n(&gAlsReportIntervalMs, __ATOMIC_ACQUIRE);
+}
+
 extern "C" void tb710fu_hid_als_report(uint32_t milli_lux)
 {
     if (milli_lux > 100000000u) milli_lux = 100000000u;

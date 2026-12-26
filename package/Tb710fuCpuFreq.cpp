@@ -42,6 +42,7 @@ extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 extern uint64_t tb710fu_touch_last_mach(void);
 extern bool tb710fu_backlight_is_off(void);
 extern int tb710fu_a750_temp_deci_c(void);
+extern int tb710fu_battery_temp_deci_c(void) __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping;
 }
 
@@ -174,6 +175,9 @@ struct Window {
     uint32_t preKHz;
     uint32_t minKHz;
     uint32_t maxKHz;
+    uint32_t stateKHz;
+    uint32_t lmhHits;
+    uint32_t lmhMinMHz;
     unsigned rawRows;
     unsigned usableRows;
     uint32_t dcvsCtrl;
@@ -833,7 +837,8 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
         const uint64_t wiEnd = __atomic_load_n(&gWiActiveEnd, __ATOMIC_RELAXED);
         const bool wiActive = (wiEnd != 0u && timestamp < wiEnd);
         want = __atomic_load_n(wiActive ? &gPerfWiLevel[d] : &gPerfUiLevel[d], __ATOMIC_RELAXED);
-    } else if (cls == PERFCONTROL_CLASS_USER_INITIATED) {
+    } else if (cls == PERFCONTROL_CLASS_USER_INITIATED ||
+               cls == PERFCONTROL_CLASS_DEFAULT) {
         want = __atomic_load_n(&gPerfInLevel[d], __ATOMIC_RELAXED);
     } else {
         return;
@@ -925,15 +930,24 @@ void initEnabledWindows(bool applyStaticVote) {
     }
 }
 
+static inline int readBatteryTempDeciC() {
+    return tb710fu_battery_temp_deci_c ? tb710fu_battery_temp_deci_c() : -1;
+}
+
+static inline uint32_t computeLinearTaperPm(int temp, int startTemp, int endTemp) {
+    const int hi = (endTemp > startTemp + 10) ? endTemp : (startTemp + 10);
+    if (temp <= startTemp) return 0u;
+    if (temp >= hi) return 1000u;
+    return static_cast<uint32_t>((temp - startTemp) * 1000 / (hi - startTemp));
+}
+
 static inline uint32_t computeCpuThermalTaperPm(int cpuTemp, int warmTemp, int hotTemp) {
-    // Smooth linear thermal taper matching GPU DCVS style: ramp from 0% at
-    // (warmTemp - 4.0C) to 100% at hotTemp so CPU frequency steps down across
-    // EPSS OPP levels instead of hitting a sudden two-step cliff.
-    const int taperStart = warmTemp - 40;
-    const int taperEnd = (hotTemp > taperStart + 10) ? hotTemp : (taperStart + 10);
-    if (cpuTemp <= taperStart) return 0u;
-    if (cpuTemp >= taperEnd) return 1000u;
-    return static_cast<uint32_t>((cpuTemp - taperStart) * 1000 / (taperEnd - taperStart));
+    return computeLinearTaperPm(cpuTemp, warmTemp, hotTemp);
+}
+
+static inline uint32_t computeBattThermalTaperPm(int battTemp, int warmTemp, int hotTemp) {
+    if (battTemp < 0) return 0u;
+    return computeLinearTaperPm(battTemp, warmTemp, hotTemp);
 }
 
 struct PmThermReporter {
@@ -941,22 +955,65 @@ struct PmThermReporter {
     int32_t lastThermLevel = -1;
     int32_t lastPerfWarn = -1;
     uint64_t sinceUpdateNs = 0;
+    uint64_t cpuOverRedlineNs = 0;
+    uint64_t cpuOverCritNs = 0;
+    uint8_t tier2Level = 0; // 0 = Normal (Tier 1 silent cruising), 1 = Danger, 2 = Warning
 
-    void update(uint64_t elapsedNs, int cpuTemp, uint32_t taperPm, uint32_t speedLimitPct) {
+    void update(uint64_t elapsedNs, int cpuTemp, int battTemp, uint32_t speedLimitPct) {
         sinceUpdateNs += elapsedNs;
-        uint32_t qSpeed = ((speedLimitPct + 2u) / 5u) * 5u;
-        if (qSpeed > 100u) qSpeed = 100u;
-        if (qSpeed < 20u) qSpeed = 20u;
-        const uint32_t thermLevel = (cpuTemp >= 1030) ? static_cast<uint32_t>(kIOPMThermalLevelWarning)
-                                  : ((taperPm >= 1000u) ? static_cast<uint32_t>(kIOPMThermalLevelDanger)
-                                                        : static_cast<uint32_t>(kIOPMThermalLevelNormal));
-        const uint32_t perfWarn = (qSpeed < 100u) ? 100u : 0u;
+        constexpr uint64_t kCpuDangerHoldNs = 2000000000ull;
+        constexpr uint64_t kCpuCritHoldNs   = 1000000000ull;
+        constexpr uint64_t kMinPublishGapNs = 5000000000ull;
+
+        if (cpuTemp >= TbPower::kCpuSafetyTripDeciC) {
+            if (cpuOverRedlineNs < kCpuDangerHoldNs) cpuOverRedlineNs += elapsedNs;
+        } else {
+            cpuOverRedlineNs = 0;
+        }
+        if (cpuTemp >= TbPower::kCpuCritTripDeciC) {
+            if (cpuOverCritNs < kCpuCritHoldNs) cpuOverCritNs += elapsedNs;
+        } else {
+            cpuOverCritNs = 0;
+        }
+
+        const bool battValid = (battTemp >= 0);
+        const bool critTrip = (cpuOverCritNs >= kCpuCritHoldNs) ||
+                              (battValid && battTemp >= TbPower::kBattCritTripDeciC);
+        const bool dangerTrip = (cpuOverRedlineNs >= kCpuDangerHoldNs) ||
+                                (battValid && battTemp >= TbPower::kBattSafetyTripDeciC);
+        const bool critClear = (cpuTemp <= TbPower::kCpuCritClearDeciC) &&
+                               (!battValid || battTemp <= TbPower::kBattCritClearDeciC);
+        const bool dangerClear = (cpuTemp <= TbPower::kCpuSafetyClearDeciC) &&
+                                 (!battValid || battTemp <= TbPower::kBattSafetyClearDeciC);
+
+        if (critTrip) {
+            tier2Level = 2u;
+        } else if (tier2Level == 2u) {
+            if (dangerClear) tier2Level = 0u;
+            else if (critClear) tier2Level = 1u;
+        } else if (dangerTrip) {
+            tier2Level = 1u;
+        } else if (tier2Level == 1u && dangerClear) {
+            tier2Level = 0u;
+        }
+
+        uint32_t thermLevel = static_cast<uint32_t>(kIOPMThermalLevelNormal);
+        uint32_t perfWarn = 0u;
+        uint32_t qSpeed = 100u;
+        if (tier2Level > 0u) {
+            thermLevel = (tier2Level >= 2u) ? static_cast<uint32_t>(kIOPMThermalLevelWarning)
+                                            : static_cast<uint32_t>(kIOPMThermalLevelDanger);
+            perfWarn = 100u;
+            qSpeed = ((speedLimitPct + 2u) / 5u) * 5u;
+            if (qSpeed > 95u) qSpeed = 95u;
+            if (qSpeed < 20u) qSpeed = 20u;
+        }
 
         const bool first = (lastSpeedLimit < 0);
         const bool changed = (static_cast<int32_t>(qSpeed) != lastSpeedLimit) ||
                              (static_cast<int32_t>(thermLevel) != lastThermLevel) ||
                              (static_cast<int32_t>(perfWarn) != lastPerfWarn);
-        if (!first && (!changed || sinceUpdateNs < 1000000000ull)) return;
+        if (!first && (!changed || sinceUpdateNs < kMinPublishGapNs)) return;
 
         IOPMrootDomain *root = IOService::getPMRootDomain();
         if (!root) return;
@@ -1141,14 +1198,30 @@ void governorThread(void *, wait_result_t) {
         uint64_t maxPBusy = 0;
         const bool peerReady = peerEnabled && hotDomain && !highFps && !screenOff &&
                                mode != TbPower::Saver && tb710fu_a750_cpu_peer_ready(t, peerMaxAge);
+        uint64_t sumBusy = 0;
+        for (unsigned d = 0; d < kDomains; ++d) sumBusy += busy[d];
+        const uint32_t avgBusy = static_cast<uint32_t>(sumBusy / kDomains);
+        sustained = avgBusy >= kSustainedAvgPm || (hotDomain && mode != TbPower::Saver);
+
         int domTemp[kDomains] = {};
         const int cpuTemp = readCpuTsensDeciC(domTemp);
+        const int battTemp = readBatteryTempDeciC();
         const auto &thermalPol = TbPower::thermalPolicy(mode);
-        static constexpr uint32_t kHotCapKHz[kDomains] = {
-            1689600u, 2323200u, 2553600u, 2323200u
+        static constexpr uint32_t kCruiseCapKHz[kDomains] = {
+            1689600u, 2016000u, 2016000u, 2016000u
         };
-        const uint32_t thermalTaperPm =
+        static constexpr uint32_t kSafetyCapKHz[kDomains] = {
+            1459200u, 1728000u, 1728000u, 1728000u
+        };
+        const uint32_t cpuTaperPm =
             computeCpuThermalTaperPm(cpuTemp, thermalPol.cpuWarmTemp, thermalPol.cpuHotTemp);
+        const uint32_t battTaperPm =
+            computeBattThermalTaperPm(battTemp, thermalPol.battWarmTemp, thermalPol.battHotTemp);
+        const uint32_t thermalTaperPm = (cpuTaperPm > battTaperPm) ? cpuTaperPm : battTaperPm;
+        const bool burstSafe = (pmTherm.tier2Level == 0u) && (cpuTemp > 0) &&
+                               (cpuTemp < TbPower::kCpuSafetyClearDeciC) &&
+                               (battTemp < 0 || battTemp < TbPower::kBattSafetyClearDeciC);
+        const bool interactiveBurst = burstSafe && (highFps || (!sustained && !hotDomain));
         const unsigned downHold = screenOff ? 1u : ((mode == TbPower::Performance && fastPoll) ? 12u : (fastPoll ? 7u : 3u));
         unsigned newlyReady = 0;
         uint32_t peakVotedKHz = 0;
@@ -1186,11 +1259,18 @@ void governorThread(void *, wait_result_t) {
             // Attribute the elapsed interval to the vote in effect before this update.
             mhzNs[d] += static_cast<uint64_t>(w.votedKHz / 1000u) * ns;
             busyNs[d] += busy[d] * ns;
+            const uint32_t hwStateKHz = (rd32(w.va, kRegDomainState) & 0xffu) * kXoKHz;
+            __atomic_store_n(&w.stateKHz, hwStateKHz, __ATOMIC_RELAXED);
+            if (busy[d] >= 750u && hwStateKHz && w.votedKHz && hwStateKHz * 100u < w.votedKHz * 88u) {
+                ++w.lmhHits;
+                const uint32_t sm = hwStateKHz / 1000u;
+                if (!w.lmhMinMHz || sm < w.lmhMinMHz) w.lmhMinMHz = sm;
+            }
             unsigned want = l.count - 1;
             const uint64_t topBusy = (mode == TbPower::Performance && highFps) ? 580u : (highFps ? 650u : TbPower::cpuTopPm);
             if (busy[d] < topBusy) {
-                const uint64_t utilMul = highFps ? 145u : 135u;
-                const uint64_t need = static_cast<uint64_t>(w.votedKHz) * busy[d] * utilMul / 100000;
+                const uint64_t utilMul = highFps ? 220u : 195u;
+                const uint64_t need = static_cast<uint64_t>(w.votedKHz) * busy[d] * utilMul / 100000u;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
@@ -1221,11 +1301,20 @@ void governorThread(void *, wait_result_t) {
             const uint32_t maxKHz = l.khz[l.count - 1];
             uint32_t cap = maxKHz;
             const int effDomTemp = (domTemp[d] > cpuTemp - 60) ? domTemp[d] : (cpuTemp - 60);
-            const uint32_t domTaperPm =
+            const uint32_t domCpuTaperPm =
                 computeCpuThermalTaperPm(effDomTemp, thermalPol.cpuWarmTemp, thermalPol.cpuHotTemp);
-            if (domTaperPm > 0u && maxKHz > kHotCapKHz[d]) {
+            uint32_t domTaperPm = (domCpuTaperPm > battTaperPm) ? domCpuTaperPm : battTaperPm;
+            if (interactiveBurst && effDomTemp < thermalPol.cpuHotTemp) {
+                domTaperPm = 0u;
+            }
+            if (pmTherm.tier2Level >= 2u && cap > kSafetyCapKHz[d]) {
+                cap = kSafetyCapKHz[d];
+            } else if (pmTherm.tier2Level == 1u) {
+                const uint32_t tier2Cap = (kCruiseCapKHz[d] + kSafetyCapKHz[d]) / 2u;
+                if (cap > tier2Cap) cap = tier2Cap;
+            } else if (domTaperPm > 0u && maxKHz > kCruiseCapKHz[d]) {
                 cap = maxKHz - static_cast<uint32_t>(
-                                   static_cast<uint64_t>(maxKHz - kHotCapKHz[d]) * domTaperPm / 1000u);
+                                   static_cast<uint64_t>(maxKHz - kCruiseCapKHz[d]) * domTaperPm / 1000u);
             }
             if (d > 0 && maxKHz > 0u) {
                 const uint32_t pct = static_cast<uint32_t>((static_cast<uint64_t>(cap) * 100u) / maxKHz);
@@ -1268,10 +1357,7 @@ void governorThread(void *, wait_result_t) {
         // for six windows. Background threads that migrate between
         // cores fail both tests, which is exactly the measured case.
         // `framing` bypasses this entirely — see the call sites below.
-        uint64_t sumBusy = 0;
-        for (unsigned d = 0; d < kDomains; ++d) sumBusy += busy[d];
-        const uint32_t avgBusy = static_cast<uint32_t>(sumBusy / kDomains);
-        sustained = avgBusy >= kSustainedAvgPm || (hotDomain && mode != TbPower::Saver);
+        // sustained computed before the per-domain thermal cap loop above
 
         // maxPBusy deliberately excludes d0 (it only aggregates the performance
         // domains, see the `d > 0` guard on its update), so a quiet big cluster
@@ -1371,13 +1457,16 @@ void governorThread(void *, wait_result_t) {
             winNs = 0;
         }
         for (unsigned d = 0; d < kDomains; ++d) {
-            if (gDomain[d].votedKHz > peakVotedKHz) peakVotedKHz = gDomain[d].votedKHz;
+            const uint32_t effKHz = (gCurBusyPm[d] >= 250u && gDomain[d].stateKHz)
+                                        ? gDomain[d].stateKHz
+                                        : gDomain[d].votedKHz;
+            if (effKHz > peakVotedKHz) peakVotedKHz = effKHz;
         }
         if (peakVotedKHz) {
             gPEClockFrequencyInfo.cpu_frequency_hz = static_cast<uint64_t>(peakVotedKHz) * 1000ULL;
         }
         IOLockUnlock(gLock);
-        pmTherm.update(ns, cpuTemp, thermalTaperPm, minSpeedLimitPct);
+        pmTherm.update(ns, cpuTemp, battTemp, minSpeedLimitPct);
 
         if (newlyReady) {
             deferred &= ~newlyReady;
@@ -1570,12 +1659,16 @@ extern "C" void tb710fu_cpufreq_start(void) {
 
 extern "C" void tb710fu_cpufreq_report(void) {
     const int cpuTemp = readCpuTsensDeciC();
+    const int battTemp = readBatteryTempDeciC();
     const auto &tpol = TbPower::thermalPolicy(tb710fu_power_mode());
-    const uint32_t taperPm = computeCpuThermalTaperPm(cpuTemp, tpol.cpuWarmTemp, tpol.cpuHotTemp);
+    const uint32_t cpuTaperPm = computeCpuThermalTaperPm(cpuTemp, tpol.cpuWarmTemp, tpol.cpuHotTemp);
+    const uint32_t battTaperPm = computeBattThermalTaperPm(battTemp, tpol.battWarmTemp, tpol.battHotTemp);
+    const uint32_t taperPm = (cpuTaperPm > battTaperPm) ? cpuTaperPm : battTaperPm;
     const unsigned tcap = (taperPm >= 1000u) ? 2u : ((taperPm > 0u) ? 1u : 0u);
-    printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% tcap=%u(%u%%) cpuT=%d.%dC d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u) dom=%u,%u,%u,%u,%u,%u peer_rise=%u/%u/%u\n",
+    printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% tcap=%u(%u%%) cpuT=%d.%dC batT=%d.%dC d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u) dom=%u,%u,%u,%u,%u,%u peer_rise=%u/%u/%u\n",
            gMode, gStage, gFrameMs, gFramePct, tcap, taperPm / 10u,
            cpuTemp / 10, (cpuTemp >= 0 ? cpuTemp : -cpuTemp) % 10,
+           battTemp >= 0 ? battTemp / 10 : -1, battTemp >= 0 ? battTemp % 10 : 0,
            gDomain[0].votedKHz / 1000u, gCurBusyPm[0] / 10u,
            gDomain[1].votedKHz / 1000u, gCurBusyPm[1] / 10u,
            gDomain[2].votedKHz / 1000u, gCurBusyPm[2] / 10u,
@@ -1587,6 +1680,18 @@ extern "C" void tb710fu_cpufreq_report(void) {
            __atomic_load_n(&gPeerRise[1], __ATOMIC_RELAXED),
            __atomic_load_n(&gPeerRise[2], __ATOMIC_RELAXED),
            __atomic_load_n(&gPeerRise[3], __ATOMIC_RELAXED));
+    uint32_t liveStateMHz[kDomains] = {}, livePerf[kDomains] = {};
+    for (unsigned d = 0; d < kDomains; ++d) {
+        if (gDomain[d].va && (rd32(gDomain[d].va, kRegEnable) & 1u)) {
+            liveStateMHz[d] = (rd32(gDomain[d].va, kRegDomainState) & 0xffu) * kXoKHz / 1000u;
+            livePerf[d] = rd32(gDomain[d].va, kRegPerfState);
+        }
+    }
+    printf("TB710FU cpufreq: hw_state_mhz d0=%u(p=%u,lmh=%u/%u) d1=%u(p=%u,lmh=%u/%u) d2=%u(p=%u,lmh=%u/%u) d3=%u(p=%u,lmh=%u/%u)\n",
+           liveStateMHz[0], livePerf[0], gDomain[0].lmhHits, gDomain[0].lmhMinMHz,
+           liveStateMHz[1], livePerf[1], gDomain[1].lmhHits, gDomain[1].lmhMinMHz,
+           liveStateMHz[2], livePerf[2], gDomain[2].lmhHits, gDomain[2].lmhMinMHz,
+           liveStateMHz[3], livePerf[3], gDomain[3].lmhHits, gDomain[3].lmhMinMHz);
     unsigned targetMv[kDomains] = {};
     uint64_t windowNs = 0;
     uint32_t meanMHz[kDomains] = {}, meanBusy[kDomains] = {}, changes[kDomains] = {};

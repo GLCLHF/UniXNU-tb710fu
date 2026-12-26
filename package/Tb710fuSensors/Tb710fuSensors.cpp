@@ -31,6 +31,7 @@ extern "C" {
 #include "Tb710fuPowerLink.h"
 #include "Tb710fuInput.h"
 #include "Tb710fuSensors.h"
+uint32_t tb710fu_hid_als_interval_ms(void) __attribute__((weak_import));
 int  tb710fu_fw_open(const char *path, void **handle, uint64_t *size) __attribute__((weak_import));
 int  tb710fu_fw_open_addon(const char *name, void **handle, uint64_t *size) __attribute__((weak_import));
 int  tb710fu_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attribute__((weak_import));
@@ -155,6 +156,8 @@ struct SensorsState {
     // HID bridge sync
     bool     alsHidSeeded = false;
     uint32_t alsHidPushes = 0;
+    uint32_t alsHidLastMlux = 0;
+    uint64_t alsHidLastPushMs = 0;
     uint32_t accelHidPushes = 0;
     uint32_t qmiTx = 0;
     uint32_t qmiRxResp = 0;
@@ -587,9 +590,24 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                         __atomic_store_n(&gSens.alsLastMlux, (int32_t)mlux, __ATOMIC_RELEASE);
                         tb710fu_backlight_auto_lux(mlux);
                         if (tb710fu_hid_als_ready()) {
-                            tb710fu_hid_als_report(mlux);
-                            gSens.alsHidSeeded = true;
-                            gSens.alsHidPushes++;
+                            const uint64_t now = nowMs();
+                            uint32_t minIvMs = tb710fu_hid_als_interval_ms ? tb710fu_hid_als_interval_ms() : 250u;
+                            if (minIvMs < 250u) minIvMs = 250u;
+                            if (minIvMs > 5000u) minIvMs = 5000u;
+                            const uint32_t prev = gSens.alsHidLastMlux;
+                            const uint32_t diff = (mlux >= prev) ? (mlux - prev) : (prev - mlux);
+                            const uint32_t deadband = (prev > 25000u) ? (prev / 50u) : 500u;
+                            const uint64_t elapsed = (now >= gSens.alsHidLastPushMs) ? (now - gSens.alsHidLastPushMs) : minIvMs;
+                            const bool shouldPush = !gSens.alsHidSeeded ||
+                                (elapsed >= minIvMs && diff >= deadband) ||
+                                (elapsed >= 2000u && mlux != prev);
+                            if (shouldPush) {
+                                tb710fu_hid_als_report(mlux);
+                                gSens.alsHidSeeded = true;
+                                gSens.alsHidLastMlux = mlux;
+                                gSens.alsHidLastPushMs = now;
+                                gSens.alsHidPushes++;
+                            }
                         }
                     }
                 }
@@ -830,6 +848,8 @@ static void sscWorker(void *, wait_result_t)
             if (mlux >= 0) {
                 tb710fu_hid_als_report((uint32_t)mlux);
                 gSens.alsHidSeeded = true;
+                gSens.alsHidLastMlux = (uint32_t)mlux;
+                gSens.alsHidLastPushMs = nowMs();
                 gSens.alsHidPushes++;
             }
         }

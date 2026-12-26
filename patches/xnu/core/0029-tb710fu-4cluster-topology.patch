@@ -50,7 +50,7 @@ with free_spill across all P-psets and weighted_spill for E0.
 +				phys_cluster_id = 0; /* E0: Cortex-A520 (EPSS d0) */
 +			} else {
 +				uint32_t aff1 = (cpu->phys_id >> 8) & 0xffU;
-+				if (aff1 == 3 || aff1 == 4) {
++				if (aff1 >= 2 && aff1 <= 4) {
 +					phys_cluster_id = 1; /* P0: Cortex-A720-high x2 (EPSS d3) */
 +				} else if (aff1 == 5 || aff1 == 6) {
 +					phys_cluster_id = 2; /* P1: Cortex-A720-low x2 (EPSS d1) */

@@ -48,18 +48,31 @@ struct ThermalPolicy {
     int gpuHardCoolTemp; // emergency 231 MHz GPU floor
     unsigned gpuSoftFloor; // minimum OPP level during soft taper
     unsigned gpuCoolCap;   // maximum OPP level while cooling
-    int cpuWarmTemp;     // apply kWarmCapKHz on CPU domains
-    int cpuHotTemp;      // apply kHotCapKHz on CPU domains
+    int cpuWarmTemp;     // Tier 1 CPU die taper start (deci-C)
+    int cpuHotTemp;      // Tier 1 CPU die full sustained taper (deci-C)
+    int battWarmTemp;    // Tier 1 battery/skin sustained taper start (deci-C)
+    int battHotTemp;     // Tier 1 battery/skin full sustained taper (deci-C)
 };
 
 constexpr ThermalPolicy thermalPolicies[] = {
-    // Balanced (0): GPU 84/91/86 C; SM8650 CPU die TSENS sits 8-12 C hotter than GPU (DT trip 108 C)
-    {840, 910, 860, 935, 6u, 4u, 920, 980},
+    // Balanced (0): GPU 84/91/86 C; CPU die 86->96 C; battery skin 41.0->45.5 C
+    {840, 910, 860, 935, 6u, 4u, 860, 960, 410, 455},
     // Saver (1): cooler envelope for lower skin temp & battery preservation
-    {780, 860, 810, 935, 4u, 3u, 860, 920},
-    // Performance (2): sustained high-FPS gaming envelope
-    {850, 925, 885, 935, 6u, 5u, 940, 1000},
+    {780, 860, 810, 935, 4u, 3u, 820, 920, 395, 435},
+    // Performance (2): sustained high-FPS gaming envelope (SM8650 DT trip 108 C)
+    {850, 925, 885, 935, 6u, 5u, 900, 980, 425, 460},
 };
+
+// Tier 2 invariant hardware safety redlines (deci-degrees Celsius) with hysteresis.
+// Only these thresholds escalate to IOPMrootDomain Performance_Warning / CPU_Speed_Limit.
+constexpr int kCpuSafetyTripDeciC   = 980;  // 98.0 C sustained die safety trip
+constexpr int kCpuSafetyClearDeciC  = 930;  // 93.0 C clear hysteresis
+constexpr int kCpuCritTripDeciC     = 1030; // 103.0 C critical die warning (5 C below 108 C DT trip)
+constexpr int kCpuCritClearDeciC    = 980;  // 98.0 C critical clear hysteresis
+constexpr int kBattSafetyTripDeciC  = 465;  // 46.5 C battery safety trip
+constexpr int kBattSafetyClearDeciC = 440;  // 44.0 C battery clear hysteresis
+constexpr int kBattCritTripDeciC    = 490;  // 49.0 C battery critical warning
+constexpr int kBattCritClearDeciC   = 465;  // 46.5 C battery critical clear hysteresis
 
 constexpr const ThermalPolicy &thermalPolicy(int mode) {
     return thermalPolicies[valid(mode) ? mode : Balanced];
