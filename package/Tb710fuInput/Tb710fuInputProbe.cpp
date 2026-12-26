@@ -3241,7 +3241,11 @@ void keys_start(void)
                 }
                 const uint64_t pNow = mach_absolute_time();
                 const uint64_t pLast = __atomic_load_n(&gTouchLastMach, __ATOMIC_RELAXED);
-                IOSleep((pLast != 0ull && pNow >= pLast && (pNow - pLast) < 4800000ull) ? 1 : 6);
+                const uint64_t pIdle = (pLast != 0ull && pNow >= pLast) ? (pNow - pLast) : ~0ull;
+                const uint32_t pSleepMs = tb710fu_backlight_is_off() ? 50u
+                                        : (pIdle < 4800000ull ? 1u
+                                        : (pIdle < 48000000ull ? 6u : 16u));
+                IOSleep(pSleepMs);
             }
             thread_terminate(current_thread());
         };

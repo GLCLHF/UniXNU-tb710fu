@@ -34,3 +34,4 @@
 0034-tb710fu-clock-frequency-info.patch
 0035-tb710fu-ktrace-bg-policy.patch
 0036-tb710fu-swap-compaction-tuning.patch
+0037-tb710fu-arm64-hotpath-cache-idle.patch

@@ -78,8 +78,8 @@ struct QrtrPkt {
     uint8_t  data[1200];
 };
 constexpr unsigned kQrtrRingSlots = 64u;
-constexpr uint32_t kAccelRate20HzBits = 0x41a00000u; // 20.0f Hz
-constexpr uint32_t kGravRate10HzBits  = 0x41200000u; // 10.0f Hz
+constexpr uint32_t kAccelRate20HzBits = 0x40a00000u; // 5.0f Hz (reduced ADSP IPC wakeups)
+constexpr uint32_t kGravRate10HzBits  = 0x40a00000u; // 5.0f Hz (reduced ADSP IPC wakeups)
 
 struct SensorsState {
     uint32_t started = 0;

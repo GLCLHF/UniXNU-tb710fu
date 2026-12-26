@@ -110,7 +110,7 @@ constexpr uint64_t kCmdDbSize = 0x20000u;
 constexpr unsigned kDdrLevels = 10u;
 constexpr uint32_t kCpuDdrKbps[kDdrLevels] = {
     0u, 2136718u, 3000000u, 6074218u, 6671875u,
-    8171875u, 10687500u, 12449218u, 14398437u, 16500000u
+    8171875u, 10687500u, 12449218u, 14398437u, 17056000u
 };
 
 // ---------------------------------------------------------------------------
@@ -462,6 +462,7 @@ struct BwmonRegs {
     uint32_t zoneActions;
     uint32_t thresCount;
     uint32_t zoneMax0;
+    bool forceClear; // BWMON_NEEDS_FORCE_CLEAR (v5/MON3 clear regs are level-triggered)
 };
 
 constexpr BwmonRegs kBwmonLlccRegs = {
@@ -469,7 +470,7 @@ constexpr BwmonRegs kBwmonLlccRegs = {
     0x108u, 0x10cu, 0xf0u,
     0x2a0u, 0x2a4u, 0x2a8u,
     0x2acu, 0x2b0u, 0x2b4u,
-    0x2b8u, 0x2bcu, 0x2e0u
+    0x2b8u, 0x2bcu, 0x2e0u, false
 };
 
 constexpr BwmonRegs kBwmonDdrRegs = {
@@ -477,7 +478,7 @@ constexpr BwmonRegs kBwmonDdrRegs = {
     0x008u, 0x00cu, 0x0fu,
     0x010u, 0x014u, 0x020u,
     0x024u, 0x028u, 0x02cu,
-    0x030u, 0x034u, 0x044u
+    0x030u, 0x034u, 0x044u, true
 };
 
 constexpr uint32_t kBwmonSampleMs = 4u;
@@ -515,7 +516,9 @@ void initBwmon(BwmonState &b, const BwmonRegs &r) {
     wr32(va, r.enable, 0u);
     wr32(va, r.irqEnable, 0u);
     wr32(va, r.irqClear, r.irqMask);
+    if (r.forceClear) wr32(va, r.irqClear, 0u);
     wr32(va, r.clear, 0x3u); // BWMON_CLEAR_CLEAR | BWMON_CLEAR_CLEAR_ALL
+    if (r.forceClear) wr32(va, r.clear, 0u);
     wr32(va, r.sampleWin, kBwmonWindowTicks);
     wr32(va, r.thresLow, 0u);
     wr32(va, r.thresMed, 0u);
@@ -543,8 +546,10 @@ uint32_t sampleBwmon(BwmonState &b, const BwmonRegs &r) {
         const uint32_t v = rd32(b.base, r.zoneMax0 + 4u * z) & 0xfffu;
         if (v > maxCnt) maxCnt = v;
     }
+    if (maxCnt) ++maxCnt; // HW reports (count - 1)
     wr32(b.base, r.enable, 0u);
     wr32(b.base, r.clear, 0x1u); // BWMON_CLEAR_CLEAR
+    if (r.forceClear) wr32(b.base, r.clear, 0u);
     wr32(b.base, r.enable, 1u);
     const uint32_t mbps = maxCnt * kBwmonUnitMbps;
     __atomic_store_n(&b.lastMbps, mbps, __ATOMIC_RELAXED);
@@ -634,7 +639,8 @@ bool initCpuDdrVoter() {
                     if (kbps) {
                         data |= 0x20000000u;
                         if (fixed[j]) {
-                            if (kbps >= 10687500u) data |= 4u;
+                            // SM8650 HLOS ACV: BIT(0)=enable_mask, BIT(1)=HLOS DDRQoS perf_mode_mask, BIT(2)=perfmode.
+                            data |= (kbps >= 10687500u) ? 0x7u : 0x1u;
                         } else {
                             uint64_t peak = (static_cast<uint64_t>(kbps) * list[j].width) / busw[j];
                             peak = (peak * 1000ULL) / list[j].unit;
@@ -660,8 +666,10 @@ bool initCpuDdrVoter() {
     gDdr.curLevel = 0;
     if (gDdr.ready) {
         gDdr.layout = qcom_rsc_layout(rd32(gDdr.rscVa, 0u));
-        printf("TB710FU cpufreq: DDR BCM voter ready (SH0=%#x MC0=%#x ACV=%#x cnt=%u)\n",
-               gDdr.sh0.addr, gDdr.mc0.addr, gDdr.acv.addr, gDdr.count);
+        printf("TB710FU cpufreq: DDR BCM voter ready (SH0=%#x u=%u w=%u v9=%u MC0=%#x u=%u w=%u v9=%u ACV=%#x cnt=%u)\n",
+               gDdr.sh0.addr, gDdr.sh0.unit, gDdr.sh0.width, gDdr.words[kDdrLevels - 1u][0] & 0x3fffu,
+               gDdr.mc0.addr, gDdr.mc0.unit, gDdr.mc0.width, gDdr.words[kDdrLevels - 1u][1] & 0x3fffu,
+               gDdr.acv.addr, gDdr.count);
     }
     return gDdr.ready;
 }
@@ -1409,8 +1417,8 @@ void governorThread(void *, wait_result_t) {
                 const uint32_t l3BwMbps = (llccBwMbps > ddrBwMbps) ? llccBwMbps : ddrBwMbps;
                 if (l3BwMbps >= 400u) {
                     unsigned bwL3Pct = 30u;
-                    if (l3BwMbps >= 10000u) bwL3Pct = 100u;
-                    else if (l3BwMbps >= 6000u) bwL3Pct = 85u;
+                    if (l3BwMbps >= 8000u) bwL3Pct = 100u;
+                    else if (l3BwMbps >= 5000u) bwL3Pct = 85u;
                     else if (l3BwMbps >= 3000u) bwL3Pct = 70u;
                     else if (l3BwMbps >= 1200u) bwL3Pct = 50u;
                     const unsigned bwL3 = (gL3Levels.count - 1u) * bwL3Pct / 100u;
@@ -1508,9 +1516,12 @@ void governorThread(void *, wait_result_t) {
                     if (wantDdr < floorDdr) wantDdr = floorDdr;
                 }
                 // R3: Hardware BWMON DDR/LLCC traffic drives direct memlat-style DDR floor.
+                // Single-core sequential streams need full DDR/LLCC clock before 4-ch saturation.
                 const uint32_t ddrSrcMbps = (ddrBwMbps > llccBwMbps) ? ddrBwMbps : llccBwMbps;
                 if (ddrSrcMbps >= 400u) {
-                    const uint64_t needKbps = static_cast<uint64_t>(ddrSrcMbps) * 1350ull; // 1.35x headroom
+                    const uint64_t ddrNeed = static_cast<uint64_t>(ddrBwMbps) * 2200ull;
+                    const uint64_t llccNeed = static_cast<uint64_t>(llccBwMbps) * 1750ull;
+                    const uint64_t needKbps = (ddrNeed > llccNeed) ? ddrNeed : llccNeed;
                     unsigned bwDdr = 0u;
                     while (bwDdr + 1u < kDdrLevels && kCpuDdrKbps[bwDdr] < needKbps) ++bwDdr;
                     if (bwDdr > wantDdr) {
