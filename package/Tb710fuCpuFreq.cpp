@@ -838,7 +838,7 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
         const bool wiActive = (wiEnd != 0u && timestamp < wiEnd);
         want = __atomic_load_n(wiActive ? &gPerfWiLevel[d] : &gPerfUiLevel[d], __ATOMIC_RELAXED);
     } else if (cls == PERFCONTROL_CLASS_USER_INITIATED ||
-               cls == PERFCONTROL_CLASS_DEFAULT) {
+               cls == PERFCONTROL_CLASS_NONUI) {
         want = __atomic_load_n(&gPerfInLevel[d], __ATOMIC_RELAXED);
     } else {
         return;
