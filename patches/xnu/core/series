@@ -41,3 +41,4 @@
 0042-tb710fu-development-validation-defaults.patch
 0043-tb710fu-development-no-ubsan.patch
 0044-tb710fu-pipe2-return-descriptors.patch
+0057-tb710fu-hv-trap-unsupported.patch

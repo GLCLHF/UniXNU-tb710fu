@@ -1,0 +1,46 @@
+Answer Hypervisor.framework's trap with HV_UNSUPPORTED instead of SIGSYS.
+
+hv_vm_create() of 26C91 ends in Mach trap 5 (hv_trap), which was kern_invalid here and raised EXC_SYSCALL.
+The framework returns a non-zero trap result unchanged.
+
+Origin-Commit: none (original)
+Upstream-Ref: UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a (trap table as in apple-oss-distributions/xnu@ac9718f)
+
+diff --git a/osfmk/kern/syscall_sw.c b/osfmk/kern/syscall_sw.c
+index c1449f5..601e435 100644
+--- a/osfmk/kern/syscall_sw.c
++++ b/osfmk/kern/syscall_sw.c
+@@ -102,13 +102,23 @@ int kern_invalid_debug = 0;
+ #include <mach/mk_timer.h>
+ 
+ 
++/*
++ * Hypervisor.framework enters the kernel through trap 5 and returns its result to the caller. There is no
++ * hypervisor here (EL2 belongs to the firmware): answer HV_UNSUPPORTED of <Hypervisor/hv_error.h>.
++ */
++static kern_return_t
++hv_trap_unsupported(__unused void *args)
++{
++	return (kern_return_t)0xfae9400f;
++}
++
+ const mach_trap_t       mach_trap_table[MACH_TRAP_TABLE_COUNT] = {
+ /* 0 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
+ /* 1 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
+ /* 2 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
+ /* 3 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
+ /* 4 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
+-/* 5 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
++/* 5 */ MACH_TRAP(hv_trap_unsupported, 0, 0, NULL),
+ /* 6 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
+ /* 7 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
+ /* 8 */ MACH_TRAP(kern_invalid, 0, 0, NULL),
+@@ -249,7 +259,7 @@ const char * const mach_syscall_name_table[MACH_TRAP_TABLE_COUNT] = {
+ /* 2 */ "kern_invalid",
+ /* 3 */ "kern_invalid",
+ /* 4 */ "kern_invalid",
+-/* 5 */ "kern_invalid",
++/* 5 */ "hv_trap_unsupported",
+ /* 6 */ "kern_invalid",
+ /* 7 */ "kern_invalid",
+ /* 8 */ "kern_invalid",
