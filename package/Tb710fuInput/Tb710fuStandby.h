@@ -65,6 +65,22 @@ struct Tb710fuKeyIrq {
     static constexpr uint8_t kLatchedClear = 0x14u, kEnableSet = 0x15u;
     static constexpr uint8_t kKey = 1u << 7;
 
+    template <class Io> static bool armPdc(Io &io, uint32_t pin, uint32_t type)
+    {
+        const uint32_t version = io.pdcRead(kPdcVersion);
+        if (version == 0u || version == UINT32_MAX) return false;
+        const uint32_t config = kPdcConfig + 4u * pin;
+        const uint32_t value = (io.pdcRead(config) & ~kPdcTypeMask) | type;
+        if (version >= kPdcVersion32) {
+            io.pdcWrite(config, value | kPdcEnable);
+        } else {
+            const uint32_t bank = kPdcEnableBank + 4u * (pin / 32u);
+            io.pdcWrite(config, value);
+            io.pdcWrite(bank, io.pdcRead(bank) | 1u << (pin % 32u));
+        }
+        return true;
+    }
+
     // Rising edge only, so releasing the key that started the sleep is not a wake.
     // Io: read8, write8 (0 on success), channelWrite, pdcRead, pdcWrite. Returns 0 or the failed step.
     template <class Io> static int arm(Io &io)
@@ -77,22 +93,32 @@ struct Tb710fuKeyIrq {
         if (io.write8(kPolarityHigh, static_cast<uint8_t>(high | kKey))) return 5;
         if (io.write8(kPolarityLow, static_cast<uint8_t>(low & ~kKey))) return 6;
 
-        const uint32_t version = io.pdcRead(kPdcVersion);
-        if (version == 0u || version == UINT32_MAX) return 7;
-        const uint32_t config = kPdcConfig + 4u * kPdcPin;
-        uint32_t value = (io.pdcRead(config) & ~kPdcTypeMask) | kPdcLevelHigh;
-        if (version >= kPdcVersion32) {
-            io.pdcWrite(config, value | kPdcEnable);
-        } else {
-            io.pdcWrite(config, value);
-            io.pdcWrite(kPdcEnableBank, io.pdcRead(kPdcEnableBank) | 1u << kPdcPin);
-        }
+        if (!armPdc(io, kPdcPin, kPdcLevelHigh)) return 7;
 
         io.channelWrite(kAccEnable, 1u);
         if (io.read8(kEnableSet, &enabled)) return 8;
         if (enabled & kKey) return 0;
         if (io.write8(kLatchedClear, kKey)) return 9;
         return io.write8(kEnableSet, kKey) ? 10 : 0;
+    }
+};
+
+// Cover opening as an interrupt: GPIO66 rises -> PDC pin 109 -> SPI 624.
+// Route: Linux pinctrl-sm8650.c sm8650_pdc_map {66, 109}; live.dts qcom,pdc-ranges <94 609 31>.
+// TLMM only forwards the pin (msm_gpio_irq_reqres); its own summary interrupt stays off.
+struct Tb710fuCoverIrq {
+    static constexpr uint32_t kIntid = 32u + 624u;
+    static constexpr uint32_t kPdcPin = 109u, kPdcEdgeRising = 6u;
+    static constexpr uint32_t kIntrConfig = 8u, kWakePresent = 1u << 6, kWakeEnable = 1u << 7;
+
+    // Io: pinRead, pinWrite, pdcRead, pdcWrite. Returns 0 or the failed step.
+    template <class Io> static int arm(Io &io)
+    {
+        const uint32_t config = io.pinRead(kIntrConfig);
+        if (config == UINT32_MAX || !(config & kWakePresent)) return 1;
+        if (!Tb710fuKeyIrq::armPdc(io, kPdcPin, kPdcEdgeRising)) return 2;
+        io.pinWrite(kIntrConfig, config | kWakeEnable);
+        return (io.pinRead(kIntrConfig) & kWakeEnable) ? 0 : 3;
     }
 };
 

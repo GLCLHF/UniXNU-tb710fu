@@ -2429,7 +2429,7 @@ int spmiChannelWrite8(const Region &channel, uint8_t reg, uint8_t value)
 // kern.tb710fu_sleep_deep. Nothing below touches hardware until it is first set.
 enum KeyIrqState : int32_t { kKeyIrqOff = 0, kKeyIrqRequested = 1, kKeyIrqArmed = 2 }; // negative: failed
 Region gPonCh, gPdc;
-volatile int32_t gKeyIrqState = kKeyIrqOff;
+volatile int32_t gKeyIrqState = kKeyIrqOff, gCoverIrqState = kKeyIrqOff;
 volatile uint32_t gKeyIrqs, gKeyIrqIdle;
 volatile int32_t gSleepDeepMode;
 volatile uint32_t gSleepDeepWakeS = 120u;
@@ -2440,6 +2440,8 @@ struct KeyIrqIo {
     void channelWrite(uint32_t offset, uint32_t value) { wr32(gPonCh, offset, value); }
     uint32_t pdcRead(uint32_t offset) { return rd32(gPdc, offset); }
     void pdcWrite(uint32_t offset, uint32_t value) { wr32(gPdc, offset, value); }
+    uint32_t pinRead(uint32_t offset) { return rd32(gCoverPin, offset); }
+    void pinWrite(uint32_t offset, uint32_t value) { wr32(gCoverPin, offset, value); }
 };
 
 uint32_t acknowledgeKeyIrq()
@@ -2463,6 +2465,18 @@ void keyIrq(void *)
         (void)armcpu_spi_mask(Tb710fuKeyIrq::kIntid, true);
         __atomic_store_n(&gKeyIrqState, -20, __ATOMIC_RELEASE);
     }
+}
+
+// The key thread polls the cover while the system runs; the edge only has to end the sleep wait.
+void coverIrq(void *) {}
+
+int32_t armCoverIrq()
+{
+    if (!gCoverPin.va || !gPdc.va) return -11;
+    KeyIrqIo io;
+    if (const int step = Tb710fuCoverIrq::arm(io)) return -step;
+    return armcpu_spi_attach(Tb710fuCoverIrq::kIntid, true, coverIrq, nullptr, nullptr, nullptr) == kIOReturnSuccess
+        ? kKeyIrqArmed : -14;
 }
 
 // On the key thread: the arbiter observer channel it uses for the PON peripheral has no lock.
@@ -2496,6 +2510,20 @@ int checkStandbyPower(uint32_t intid)
         (void)acknowledgeKeyIrq();
         return 0;
     }
+    if (intid == Tb710fuCoverIrq::kIntid) {
+        // An edge that arrives between this read and the acknowledge would be lost, so wait out the bounce.
+        // 5 ms on the counter: this runs with interrupts masked.
+        uint64_t hz = 0, start = 0, now = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0\n\tisb\n\tmrs %1, cntvct_el0" : "=r"(hz), "=r"(start));
+        do {
+            if ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) != 0u) {
+                __atomic_store_n(&gWakeByCover, 1u, __ATOMIC_RELEASE);
+                return 1;
+            }
+            __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(now));
+        } while (now - start < hz / 200u);
+        return 0;
+    }
     if (intid != 27u) return 0; // ArmCpu virtual timer PPI
     if (gStandbyCoverClosed && gCoverPin.va != 0u) {
         if ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) != 0u) {
@@ -2522,7 +2550,7 @@ void restoreStandby()
     __atomic_store_n(&gTouchResume, 1u, __ATOMIC_RELEASE);
 }
 
-const uint32_t kStandbyWakeSpis[] = {Tb710fuKeyIrq::kIntid};
+const uint32_t kStandbyWakeSpis[] = {Tb710fuKeyIrq::kIntid, Tb710fuCoverIrq::kIntid};
 // wake_spi_count 0 is the 8 Hz key and cover poll; tb710fu_standby_select chooses for each sleep.
 armcpu_sleep_board gStandbyBoard = {
     prepareStandby, checkStandbyPower, restoreStandby, kStandbyWakeSpis, 0, nullptr, 0
@@ -2623,10 +2651,12 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         (void)tb710fu_backlight_power(false);
         if (tb710fu_gop_sleep_suspend && tb710fu_backlight_is_off()) tb710fu_gop_sleep_suspend();
         if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
+        if (tb710fu_camera_sleep) tb710fu_camera_sleep();
+        const int sensors = tb710fu_sensors_sleep ? tb710fu_sensors_sleep() : -1;
         readRpmhStats(gRpmhBefore);
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
                     armcpu_sleep_stats.entries,
-                    (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
+                    (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED), sensors);
     } else if (message == kIOMessageSystemWillNotSleep) {
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
@@ -2702,6 +2732,7 @@ void registerStandby()
         TB710FU_LOG("standby: wake reasons unavailable (priority interest failed)\n");
     if (!map_region(kRpmhStatsBase, kRpmhStatsBytes, gRpmhStats))
         TB710FU_LOG("standby: AOSS sleep statistics did not map\n");
+    registerSleepDomains();
     __atomic_store_n(&gStandbyFail, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&tb710fu_wake_ready, 1u, __ATOMIC_RELEASE);
     TB710FU_LOG("standby ready: PON + Hall cover (platform-sleep=1)\n");
@@ -2750,8 +2781,9 @@ void keys_loop(void)
 
         if (__atomic_load_n(&gKeyIrqState, __ATOMIC_ACQUIRE) == kKeyIrqRequested) {
             const int32_t state = armKeyIrq();
+            gCoverIrqState = state == kKeyIrqArmed ? armCoverIrq() : state;
             __atomic_store_n(&gKeyIrqState, state, __ATOMIC_RELEASE);
-            TB710FU_LOG("standby: power key interrupt state=%d\n", state);
+            TB710FU_LOG("standby: power key interrupt state=%d cover=%d\n", state, gCoverIrqState);
         }
 
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
@@ -3625,15 +3657,16 @@ extern "C" void tb710fu_no_sleep_set(int enabled)
 }
 
 // From ArmCpu's sleep wait (build-tb710fu-armcpu.py), boot CPU only, interrupts masked. Returns the
-// wake-after seconds when the wait may rely on the key interrupt, 0 for the poll. A closed cover
-// polls: GPIO66 is not routed as an interrupt here.
+// wake-after seconds when the wait may rely on interrupts, 0 for the poll. A closed cover needs its
+// own interrupt as well; without it the poll stays.
 extern "C" uint32_t tb710fu_standby_select(void)
 {
     const bool closed = gCoverPin.va != 0u &&
                         (tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u;
-    const bool interrupt = __atomic_load_n(&gSleepDeepMode, __ATOMIC_ACQUIRE) != 0 && !closed &&
-                           __atomic_load_n(&gKeyIrqState, __ATOMIC_ACQUIRE) == kKeyIrqArmed;
-    gStandbyBoard.wake_spi_count = interrupt ? 1u : 0u;
+    const bool interrupt = __atomic_load_n(&gSleepDeepMode, __ATOMIC_ACQUIRE) != 0 &&
+                           __atomic_load_n(&gKeyIrqState, __ATOMIC_ACQUIRE) == kKeyIrqArmed &&
+                           (!closed || gCoverIrqState == kKeyIrqArmed);
+    gStandbyBoard.wake_spi_count = !interrupt ? 0u : closed ? 2u : 1u;
     return interrupt ? __atomic_load_n(&gSleepDeepWakeS, __ATOMIC_ACQUIRE) : 0u;
 }
 

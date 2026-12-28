@@ -25,6 +25,9 @@ struct Model {
     void channelWrite(uint32_t o, uint32_t v) { channel[o / 4] = v; }
     uint32_t pdcRead(uint32_t o) { return pdc[o / 4]; }
     void pdcWrite(uint32_t o, uint32_t v) { pdc[o / 4] = v; }
+    uint32_t pin[4] = {};
+    uint32_t pinRead(uint32_t o) { return pin[o / 4]; }
+    void pinWrite(uint32_t o, uint32_t v) { pin[o / 4] = v; }
 };
 
 static void arming()
@@ -54,6 +57,32 @@ static void arming()
     assert(Key::arm(dead) == 7 && !dead.reg[Key::kEnableSet]);
 }
 
+static void coverArming()
+{
+    using Cover = Tb710fuCoverIrq;
+    const uint32_t config = (0x110u + 4u * 109u) / 4u, bank = (0x10u + 4u * 3u) / 4u;
+    for (const uint32_t version : {0x30200u, 0x30000u}) {
+        Model m;
+        m.pdc[Key::kPdcVersion / 4] = version;
+        m.pin[2] = 0x3c0u & ~Cover::kWakeEnable;
+        assert(Cover::arm(m) == 0 && m.pin[2] == 0x3c0u && m.pin[0] == 0 && m.pin[1] == 0);
+        assert(m.pdc[config] == (version >= 0x30200u ? 0xeu : 0x6u));
+        assert(m.pdc[bank] == (version >= 0x30200u ? 0u : 1u << 13));
+    }
+    Model absent;
+    absent.pdc[Key::kPdcVersion / 4] = 0x30200;
+    assert(Cover::arm(absent) == 1 && absent.pdc[config] == 0);
+    // Closed cover: both lines are kept, and either is found after a power-down.
+    const uint32_t spis[] = {Key::kIntid, Cover::kIntid};
+    uint32_t saved[ARMCPU_SLEEP_SPI_WORDS] = {}, keep[ARMCPU_SLEEP_SPI_WORDS], pending[ARMCPU_SLEEP_SPI_WORDS] = {};
+    for (const uint32_t id : spis) saved[id / 32] |= 1u << (id % 32);
+    armcpu_sleep_keep(saved, spis, 2, keep);
+    pending[Cover::kIntid / 32] = 1u << (Cover::kIntid % 32);
+    assert(armcpu_sleep_pending_source(pending, keep) == Cover::kIntid);
+    armcpu_sleep_keep(saved, spis, 1, keep);
+    assert(armcpu_sleep_pending_source(pending, keep) == ARMCPU_SLEEP_SPURIOUS);
+}
+
 static void waitChoice()
 {
     const uint32_t spis[] = {Key::kIntid};
@@ -80,6 +109,7 @@ static void waitChoice()
 int main()
 {
     arming();
+    coverArming();
     waitChoice();
     std::puts("PASS power key interrupt arming and sleep wait choice");
 }
