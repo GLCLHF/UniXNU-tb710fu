@@ -73,6 +73,13 @@ void tb710fu_no_sleep_set(int enabled);
 int tb710fu_sleep_stats_text(char *out, size_t size);
 int tb710fu_rpmh_stats_text(char *out, size_t size);
 
+/* System sleep wait: 0 polls the key at 8 Hz, 1 waits for the key interrupt in WFI, 2 also powers
+ * the boot CPU down. 1 and 2 wake by themselves after wake_s seconds. Setters return an errno. */
+int tb710fu_sleep_deep_get(void);
+int tb710fu_sleep_deep_set(int mode);
+int tb710fu_sleep_wake_s_get(void);
+int tb710fu_sleep_wake_s_set(int seconds);
+
 /* Display during system sleep: 0 untouched, 1 panel off, 2 panel off and DPU fetch stopped. */
 int tb710fu_sleep_display_get(void);
 void tb710fu_sleep_display_set(int mode);

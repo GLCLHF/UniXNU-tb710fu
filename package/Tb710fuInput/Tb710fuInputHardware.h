@@ -179,6 +179,10 @@
 #define TB710FU_SPMI_CNFG_BYTES     0x4000u
 #define TB710FU_SPMI_EE              0u                   /* the only EE this AP owns */
 
+/* live.dts interrupt-controller@b220000 reg[0]; the arbiter summary is its pin 1. */
+#define TB710FU_PDC_BASE            UINT64_C(0x0B220000)
+#define TB710FU_PDC_BYTES           0x10000u
+
 #define TB710FU_PMIC_SID_PMK8550    0u                   /* pmk8550.dtsi */
 #define TB710FU_PMIC_SID_PM8550     1u                   /* pm8550.dtsi  */
 #define TB710FU_PON_PID             0x13u                /* pon@1300 */

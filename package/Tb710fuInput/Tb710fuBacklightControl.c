@@ -217,3 +217,20 @@ static int sleep_display_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_display,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, sleep_display_sysctl, "I", "TB710FU display in system sleep (0=untouched 1=panel off 2=also stop DPU fetch)");
+
+static int sleep_deep_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)arg1;
+    int val = arg2 ? tb710fu_sleep_wake_s_get() : tb710fu_sleep_deep_get();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    return arg2 ? tb710fu_sleep_wake_s_set(val) : tb710fu_sleep_deep_set(val);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_deep,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sleep_deep_sysctl, "I", "TB710FU sleep wait (0=8 Hz poll 1=key interrupt 2=also power the boot CPU down)");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_wake_s,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 1, sleep_deep_sysctl, "I", "TB710FU seconds after which sleep modes 1 and 2 wake by themselves");

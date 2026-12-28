@@ -33,6 +33,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
 #include "ArmCpuSleep.h"
+#include "ArmCpuPsciIdle.h"
 #include "Tb710fuStandby.h"
 #include "Tb710fuTouchPacing.h"
 #include "../Tb710fuPowerPolicy.h"
@@ -41,6 +42,9 @@
 #include "Opd2515KbdProto.h"
 
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
+extern "C" int armcpu_sleep_psci_control(int set, uint32_t value);
+extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
+extern "C" IOReturn armcpu_spi_mask(uint32_t, bool);
 extern "C" void tb710fu_cpufreq_sleep_quiesce(void) __attribute__((weak_import));
 extern "C" volatile uint32_t sheng_system_sleeping = 0u;
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats;
@@ -2409,8 +2413,89 @@ void prepareStandby()
                           ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
 }
 
+int spmiChannelWrite8(const Region &channel, uint8_t reg, uint8_t value)
+{
+    if (channel.va == 0) return -1;
+    wr32(channel, 0x10u, (uint32_t)value); /* WDATA0 */
+    wr32(channel, TB710FU_SPMI_CMD, ((uint32_t)reg << 4)); /* OP_EXT_WRITEL = 0 */
+    for (unsigned poll = 0u; poll < TB710FU_SPMI_POLLS; ++poll) {
+        const uint32_t status = rd32(channel, TB710FU_SPMI_STATUS);
+        if ((status & TB710FU_SPMI_STATUS_DONE) != 0u)
+            return (status & TB710FU_SPMI_STATUS_ERRORS) != 0u ? -2 : 0;
+    }
+    return -3;
+}
+
+// kern.tb710fu_sleep_deep. Nothing below touches hardware until it is first set.
+enum KeyIrqState : int32_t { kKeyIrqOff = 0, kKeyIrqRequested = 1, kKeyIrqArmed = 2 }; // negative: failed
+Region gPonCh, gPdc;
+volatile int32_t gKeyIrqState = kKeyIrqOff;
+volatile uint32_t gKeyIrqs, gKeyIrqIdle;
+volatile int32_t gSleepDeepMode;
+volatile uint32_t gSleepDeepWakeS = 120u;
+
+struct KeyIrqIo {
+    int read8(uint8_t reg, uint8_t *value) { return tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, reg, value); }
+    int write8(uint8_t reg, uint8_t value) { return spmiChannelWrite8(gPonCh, reg, value); }
+    void channelWrite(uint32_t offset, uint32_t value) { wr32(gPonCh, offset, value); }
+    uint32_t pdcRead(uint32_t offset) { return rd32(gPdc, offset); }
+    void pdcWrite(uint32_t offset, uint32_t value) { wr32(gPdc, offset, value); }
+};
+
+uint32_t acknowledgeKeyIrq()
+{
+    const uint32_t status = rd32(gPonCh, Tb710fuKeyIrq::kIrqStatus);
+    if (status) {
+        wr32(gPonCh, Tb710fuKeyIrq::kIrqClear, status);
+        (void)spmiChannelWrite8(gPonCh, Tb710fuKeyIrq::kLatchedClear, (uint8_t)status);
+    }
+    return status;
+}
+
+// The poller still reports the key; this only drops the line. Another peripheral holding the
+// shared line is not ours to clear, so the line is masked and sleep goes back to polling.
+void keyIrq(void *)
+{
+    __atomic_add_fetch(&gKeyIrqs, 1u, __ATOMIC_RELAXED);
+    if (acknowledgeKeyIrq()) {
+        __atomic_store_n(&gKeyIrqIdle, 0u, __ATOMIC_RELAXED);
+    } else if (__atomic_add_fetch(&gKeyIrqIdle, 1u, __ATOMIC_RELAXED) >= 1000u) {
+        (void)armcpu_spi_mask(Tb710fuKeyIrq::kIntid, true);
+        __atomic_store_n(&gKeyIrqState, -20, __ATOMIC_RELEASE);
+    }
+}
+
+// On the key thread: the arbiter observer channel it uses for the PON peripheral has no lock.
+int32_t armKeyIrq()
+{
+    const uint32_t apid = (uint32_t)gKeys.pon_apid;
+    const uint32_t map = rd32(gSpmiCore, TB710FU_SPMI_APID_MAP + 4u * apid);
+    const uint32_t owner = rd32(gSpmiCnfg, TB710FU_SPMI_CNFG_OWNER + 4u * apid) & 7u;
+    if (!(map & Tb710fuKeyIrq::kIrqOwner) || owner != TB710FU_SPMI_EE) return -11;
+    if (!gPonCh.va && !map_region(TB710FU_SPMI_CHNLS_BASE + (uint64_t)apid * TB710FU_SPMI_CHNLS_STRIDE,
+                                  TB710FU_SPMI_CHNLS_STRIDE, gPonCh)) return -12;
+    if (!gPdc.va && !map_region(TB710FU_PDC_BASE, TB710FU_PDC_BYTES, gPdc)) return -13;
+    KeyIrqIo io;
+    if (const int step = Tb710fuKeyIrq::arm(io)) return -step;
+    const IOReturn rc = armcpu_spi_attach(Tb710fuKeyIrq::kIntid, false, keyIrq, nullptr, nullptr, nullptr);
+    if (rc != kIOReturnSuccess) {
+        TB710FU_LOG("standby: power key interrupt attach rc=0x%x\n", rc);
+        return -14;
+    }
+    return kKeyIrqArmed;
+}
+
 int checkStandbyPower(uint32_t intid)
 {
+    if (intid == Tb710fuKeyIrq::kIntid) {
+        // A press stays latched for keyIrq after the wake.
+        if (rd32(gPonCh, Tb710fuKeyIrq::kIrqStatus) & Tb710fuKeyIrq::kKey) {
+            __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
+            return 1;
+        }
+        (void)acknowledgeKeyIrq();
+        return 0;
+    }
     if (intid != 27u) return 0; // ArmCpu virtual timer PPI
     if (gStandbyCoverClosed && gCoverPin.va != 0u) {
         if ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) != 0u) {
@@ -2437,8 +2522,10 @@ void restoreStandby()
     __atomic_store_n(&gTouchResume, 1u, __ATOMIC_RELEASE);
 }
 
-const armcpu_sleep_board gStandbyBoard = {
-    prepareStandby, checkStandbyPower, restoreStandby, nullptr, 0, nullptr, 0
+const uint32_t kStandbyWakeSpis[] = {Tb710fuKeyIrq::kIntid};
+// wake_spi_count 0 is the 8 Hz key and cover poll; tb710fu_standby_select chooses for each sleep.
+armcpu_sleep_board gStandbyBoard = {
+    prepareStandby, checkStandbyPower, restoreStandby, kStandbyWakeSpis, 0, nullptr, 0
 };
 
 Tb710fuCoverPolicy gCoverPolicy;
@@ -2511,7 +2598,8 @@ IOReturn standbyCapability(void *, void *, natural_t message, ::IOService *, voi
     const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE) != 0u;
     const char *reason = cover ? "hall-cover"
         : __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE) ? "power-key"
-        : st.last_reason == ArmcpuWakeTimer ? "wake-timer"
+        : st.last_reason == ArmcpuWakeTimer ||
+          (st.last_reason == ArmcpuWakePowerdown && st.last_intid == ARMCPU_SLEEP_SPURIOUS) ? "wake-timer"
         : st.last_reason == ArmcpuWakeStorm ? "irq-storm" : "unknown";
     __atomic_store_n(&gLastWakeReason, reason, __ATOMIC_RELEASE);
     // A lid still recorded as closed would refuse the full wake on battery.
@@ -2659,6 +2747,12 @@ void keys_loop(void)
         uint8_t pressed = 0u;
         bool coverSettling = false;
         const uint64_t now = now_ns();
+
+        if (__atomic_load_n(&gKeyIrqState, __ATOMIC_ACQUIRE) == kKeyIrqRequested) {
+            const int32_t state = armKeyIrq();
+            __atomic_store_n(&gKeyIrqState, state, __ATOMIC_RELEASE);
+            TB710FU_LOG("standby: power key interrupt state=%d\n", state);
+        }
 
         if (__atomic_exchange_n(&gKeyResume, 0u, __ATOMIC_ACQ_REL)) {
             if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
@@ -3501,16 +3595,7 @@ extern "C" void tb710fu_input_type(const char *text)
 
 static int flash_spmi_write8(uint8_t reg, uint8_t value)
 {
-    if (gFlashCh.va == 0) return -1;
-    wr32(gFlashCh, 0x10u, (uint32_t)value); /* WDATA0 */
-    wr32(gFlashCh, TB710FU_SPMI_CMD, ((uint32_t)reg << 4)); /* OP_EXT_WRITEL = 0 */
-    for (unsigned poll = 0u; poll < TB710FU_SPMI_POLLS; ++poll) {
-        const uint32_t status = rd32(gFlashCh, TB710FU_SPMI_STATUS);
-        if ((status & TB710FU_SPMI_STATUS_DONE) != 0u) {
-            return (status & TB710FU_SPMI_STATUS_ERRORS) != 0u ? -2 : 0;
-        }
-    }
-    return -3;
+    return spmiChannelWrite8(gFlashCh, reg, value);
 }
 
 extern "C" int tb710fu_cover_is_closed(void)
@@ -3539,6 +3624,55 @@ extern "C" void tb710fu_no_sleep_set(int enabled)
     __atomic_store_n(&tb710fu_clamshell_hold, enabled ? 1u : 0u, __ATOMIC_RELEASE);
 }
 
+// From ArmCpu's sleep wait (build-tb710fu-armcpu.py), boot CPU only, interrupts masked. Returns the
+// wake-after seconds when the wait may rely on the key interrupt, 0 for the poll. A closed cover
+// polls: GPIO66 is not routed as an interrupt here.
+extern "C" uint32_t tb710fu_standby_select(void)
+{
+    const bool closed = gCoverPin.va != 0u &&
+                        (tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u;
+    const bool interrupt = __atomic_load_n(&gSleepDeepMode, __ATOMIC_ACQUIRE) != 0 && !closed &&
+                           __atomic_load_n(&gKeyIrqState, __ATOMIC_ACQUIRE) == kKeyIrqArmed;
+    gStandbyBoard.wake_spi_count = interrupt ? 1u : 0u;
+    return interrupt ? __atomic_load_n(&gSleepDeepWakeS, __ATOMIC_ACQUIRE) : 0u;
+}
+
+extern "C" int tb710fu_sleep_deep_get(void)
+{
+    return __atomic_load_n(&gSleepDeepMode, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int tb710fu_sleep_deep_set(int mode)
+{
+    if (mode < 0 || mode > 2) return EINVAL;
+    if (!__atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) return ENXIO;
+    __atomic_store_n(&gSleepDeepMode, 0, __ATOMIC_RELEASE);
+    if (armcpu_sleep_psci_control(1, 0u) < 0) return ENOTSUP;
+    if (mode == 0) return 0;
+    int32_t expected = kKeyIrqOff;
+    (void)__atomic_compare_exchange_n(&gKeyIrqState, &expected, kKeyIrqRequested, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    for (unsigned wait = 0; wait < 100u &&
+         __atomic_load_n(&gKeyIrqState, __ATOMIC_ACQUIRE) == kKeyIrqRequested; ++wait) IOSleep(20);
+    if (__atomic_load_n(&gKeyIrqState, __ATOMIC_ACQUIRE) != kKeyIrqArmed) return EIO;
+    // The live devicetree and Linux sm8650.dtsi give 0x40000004 for every core (rail-pc).
+    if (mode == 2 && armcpu_sleep_psci_control(1, ARMCPU_PSCI_STATE_POWERDOWN) < 0) return ENOMEM;
+    __atomic_store_n(&gSleepDeepMode, mode, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" int tb710fu_sleep_wake_s_get(void)
+{
+    return (int)__atomic_load_n(&gSleepDeepWakeS, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int tb710fu_sleep_wake_s_set(int seconds)
+{
+    if (seconds < 10 || seconds > 86400) return EINVAL;
+    __atomic_store_n(&gSleepDeepWakeS, (uint32_t)seconds, __ATOMIC_RELEASE);
+    return 0;
+}
+
 extern "C" int tb710fu_sleep_stats_text(char *out, size_t size)
 {
     uint64_t hz = 0;
@@ -3547,12 +3681,15 @@ extern "C" int tb710fu_sleep_stats_text(char *out, size_t size)
     const uint64_t last = st.asleep_ticks;
     return snprintf(out, size,
         "sleeps=%u last_ms=%llu total_ms=%llu last_ticks=%u total_ticks=%u wake=%s intid=%u spurious=%u masked=%u "
-        "unarmed=%u cpu_off_fail=%u deep_state=0x%x deep_tries=%u deep_off=%u deep_refused=%u clamshell=%d",
+        "unarmed=%u cpu_off_fail=%u deep_state=0x%x deep_tries=%u deep_off=%u deep_refused=%u clamshell=%d "
+        "deep_inline=%u deep_rc=%d key_irq=%d key_irqs=%u",
         st.entries, hz ? last * 1000ull / hz : 0ull, hz ? gAsleepTotal * 1000ull / hz : 0ull,
         gLastWakeTicks, st.ticks, __atomic_load_n(&gLastWakeReason, __ATOMIC_ACQUIRE), st.last_intid,
         st.spurious, st.masked, st.unarmed, st.cpu_off_failures, armcpu_sleep_deep[ArmcpuDeepState],
         armcpu_sleep_deep[ArmcpuDeepAttempts], armcpu_sleep_deep[ArmcpuDeepPowerdowns],
-        armcpu_sleep_deep[ArmcpuDeepTickRefused], (int)__atomic_load_n(&gCoverPublished, __ATOMIC_ACQUIRE));
+        armcpu_sleep_deep[ArmcpuDeepTickRefused], (int)__atomic_load_n(&gCoverPublished, __ATOMIC_ACQUIRE),
+        armcpu_sleep_deep[ArmcpuDeepInline], (int)armcpu_sleep_deep[ArmcpuDeepLastRc],
+        (int)__atomic_load_n(&gKeyIrqState, __ATOMIC_ACQUIRE), __atomic_load_n(&gKeyIrqs, __ATOMIC_RELAXED));
 }
 
 // count and ms since power-on, then how much of that the last system sleep added.
