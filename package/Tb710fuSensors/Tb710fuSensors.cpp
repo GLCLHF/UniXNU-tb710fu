@@ -80,6 +80,9 @@ struct QrtrPkt {
 constexpr unsigned kQrtrRingSlots = 64u;
 constexpr uint32_t kAccelRate20HzBits = 0x40a00000u; // 5.0f Hz (reduced ADSP IPC wakeups)
 constexpr uint32_t kGravRate10HzBits  = 0x40a00000u; // 5.0f Hz (reduced ADSP IPC wakeups)
+// The hub streams accel at about 25 Hz in batches for a 5 Hz request, and HIDDriverKit gives
+// this device one report buffer. 150 ms passes every second 80 ms batch or every 200 ms batch.
+constexpr uint64_t kAccelHidMinMs = 150u;
 
 struct SensorsState {
     uint32_t started = 0;
@@ -159,6 +162,8 @@ struct SensorsState {
     uint32_t alsHidLastMlux = 0;
     uint64_t alsHidLastPushMs = 0;
     uint32_t accelHidPushes = 0;
+    bool     accelHidPending = false;
+    uint64_t accelHidLastPushMs = 0;
     uint32_t qmiTx = 0;
     uint32_t qmiRxResp = 0;
     uint32_t qmiRxInd = 0;
@@ -626,10 +631,7 @@ static void onSscReceive(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t,
                     if (!__atomic_load_n(&gSens.gravValid, __ATOMIC_ACQUIRE)) {
                         updateOrientationFromVector(x, y);
                     }
-                    if (tb710fu_hid_accel_ready()) {
-                        tb710fu_hid_accel_report(mms2ToMilliG(x), mms2ToMilliG(y), mms2ToMilliG(z));
-                        gSens.accelHidPushes++;
-                    }
+                    gSens.accelHidPending = true;
                 }
             } else if (gSens.gravSuidFound && ssc_suid_equal(&evs.suid, &gSens.gravSuid) &&
                        ev.msg_id == SSC_MSG_SENSOR_EVENT) {
@@ -714,6 +716,17 @@ static void sscWorker(void *, wait_result_t)
             __atomic_store_n(&gSens.qrtrRingTail, tail + 1u, __ATOMIC_RELEASE);
         }
         (void)qcom_qrtr_poll(&gSens.qrtr);
+
+        // Newest accel sample of the drained batch
+        const uint64_t accelNow = nowMs();
+        if (gSens.accelHidPending && accelNow - gSens.accelHidLastPushMs >= kAccelHidMinMs &&
+            tb710fu_hid_accel_ready()) {
+            tb710fu_hid_accel_report(mms2ToMilliG(gSens.accelMms2[0]), mms2ToMilliG(gSens.accelMms2[1]),
+                                     mms2ToMilliG(gSens.accelMms2[2]));
+            gSens.accelHidPending = false;
+            gSens.accelHidLastPushMs = accelNow;
+            gSens.accelHidPushes++;
+        }
 
         // Track QMI service 400 (SNS_CLIENT_SVC)
         const int idx = qcom_qrtr_find_remote(&gSens.qrtr, SSC_QMI_SERVICE);
