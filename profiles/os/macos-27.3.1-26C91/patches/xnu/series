@@ -57,3 +57,5 @@ arch:../../../patches/xnu-12377/darwin26-shared-region.patch
 ../../../macos-27.3-26C5035r/patches/xnu-12377/kmem-alloc-failure-report.patch
 ../../../macos-27.3-26C5035r/patches/xnu-12377/macos-4k-zone-va-budget.patch
 ../../../macos-27.3-26C5035r/patches/xnu-12377/macos-swapin-io-priority.patch
+../xnu-12377/macos-owner-volume-group.patch
+../xnu-12377/macos-owner-data-system-mount.patch
