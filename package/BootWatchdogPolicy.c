@@ -34,6 +34,8 @@
  * this file compiling if the record ever drops the define. */
 extern errno_t VNOP_READDIR(vnode_t, struct uio *, int, int *, int *,
                             vfs_context_t);
+/* /chosen/apfs-preboot-uuid, set by the OS profile (IOKitBSDInit.cpp). */
+extern bool IOGetApfsPrebootUUID(char *);
 
 static const char policy_head[] =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -1248,7 +1250,12 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
 
     /* Non-fatal P0-5 diagnostic: verify Preboot & Cryptexes/OS visibility before launchd. */
     probe_path(p, scratch, "/System/Volumes/Preboot/Cryptexes/OS");
-    probe_path(p, scratch, "/System/Volumes/Preboot/84581E99-85BE-4957-AC53-2947E887B3E4");
+    uuid_string_t preboot_uuid;
+    if (IOGetApfsPrebootUUID(preboot_uuid)) {
+        char preboot[sizeof("/System/Volumes/Preboot/") + sizeof(preboot_uuid)];
+        snprintf(preboot, sizeof(preboot), "/System/Volumes/Preboot/%s", preboot_uuid);
+        probe_path(p, scratch, preboot);
+    }
     clean_stale_network_interfaces(p, scratch);
     repair_wifi_service(p, scratch);
     /* After the retype, so the duplicate scan sees the shape configd accepts. */

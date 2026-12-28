@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect decoder eligibility on the TB710FU macOS 26C5035r image.
+"""Inspect decoder eligibility on the TB710FU macOS 26C5035r and 26C91 images.
 
 Run as the logged-in user. Listing decoders initializes VideoToolbox in
 this process and may increment transport open counters. No media is played.
@@ -132,7 +132,7 @@ def main():
     signal.alarm(30)
     build = read('/usr/bin/sw_vers', '-buildVersion').decode().strip()
     # Add a build only after its parser ABI was compared (AvdWire.h, AvdCreate.h).
-    if build != '26C5035r':
+    if build not in ('26C5035r', '26C91'):
         raise SystemExit(f'unverified VideoToolbox build {build}')
     plugin = Path('/System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle/Contents/Info.plist')
     components = plistlib.loads(plugin.read_bytes())['CMClassImplementations']
