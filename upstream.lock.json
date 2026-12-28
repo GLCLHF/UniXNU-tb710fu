@@ -14,12 +14,14 @@
     "macos-27.3-26C5035r": {
       "kernelcache_sha256": "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9",
       "root_image_bytes": 17603493888,
-      "root_policies_sha256": "49da45a7bbc6360f50bb3efabae7dc0842513b701bbb1d297cd3bd333923cb68"
+      "root_policies_sha256": "49da45a7bbc6360f50bb3efabae7dc0842513b701bbb1d297cd3bd333923cb68",
+      "owner_key_sha256": "c2d8d462d0a790056bef2dddc30ae60ce210dbf0ee1cd4350a21e864db3a7d7e"
     },
     "macos-27.3.1-26C91": {
       "kernelcache_sha256": "0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87",
-      "root_image_bytes": "PENDING-26C91-SYSTEM-IMAGE",
-      "root_policies_sha256": "PENDING-26C91-SYSTEM-IMAGE"
+      "root_image_bytes": 17507024896,
+      "root_policies_sha256": "3b91b1b01ac1cfa97a0e586992ae1bfc02a13528a9c46b79a47dff879cf0a02f",
+      "owner_key_sha256": "1f2dc9e9b9adea2e790c2fef22495ad8d552098d2a7dc6569bda71bd6c1e3f6d"
     }
   },
   "xnu_prelink": {
