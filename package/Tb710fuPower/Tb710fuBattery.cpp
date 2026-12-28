@@ -270,6 +270,11 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (symbol && n) setPSProperty(symbol, n);
         OSSafeReleaseNULL(n); OSSafeReleaseNULL(symbol);
     }
+    // The snapshot uses -1 for a field the firmware did not report.
+    void known(const char *key, int value) {
+        if (value >= 0) setProperty(key, static_cast<uint32_t>(value), 32);
+        else removeProperty(key);
+    }
     void flag(const char *key, bool value) {
         const OSSymbol *symbol = OSSymbol::withCString(key);
         if (symbol) setPSProperty(symbol, value ? kOSBooleanTrue : kOSBooleanFalse);
@@ -352,11 +357,11 @@ class Tb710fuBattery : public IOPMPowerSource {
         setProperty("Tb710fuUsbInputPowerValid", s.usb_power_valid ? kOSBooleanTrue : kOSBooleanFalse);
         setProperty("Tb710fuUsbInputVoltageMv", static_cast<uint32_t>(s.adapter_mv), 32);
         setProperty("Tb710fuUsbInputCurrentMa", static_cast<uint32_t>(s.adapter_ma), 32);
-        setProperty("Tb710fuUsbCurrentMaxUa", static_cast<uint32_t>(s.usb_max_ua), 32);
-        setProperty("Tb710fuUsbInputLimitUa", static_cast<uint32_t>(s.usb_limit_ua), 32);
-        setProperty("Tb710fuUsbSourceWatts", static_cast<uint32_t>(s.source_watts), 32);
-        setProperty("Tb710fuUsbPdVerified", static_cast<uint32_t>(s.pd_verified), 32);
-        setProperty("Tb710fuUsbInputSuspended", static_cast<uint32_t>(s.input_suspended), 32);
+        known("Tb710fuUsbCurrentMaxUa", s.usb_max_ua);
+        known("Tb710fuUsbInputLimitUa", s.usb_limit_ua);
+        known("Tb710fuUsbSourceWatts", s.source_watts);
+        known("Tb710fuUsbPdVerified", s.pd_verified);
+        known("Tb710fuUsbInputSuspended", s.input_suspended);
         if (s.temperature_valid) number("Temperature", s.temperature);
         if (s.raw_mah > 0) number("AppleRawCurrentCapacity", s.raw_mah);
         if (s.full_mah > 0) {number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah);}
