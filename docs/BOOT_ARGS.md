@@ -102,6 +102,7 @@ tb710fu-touch=3 tb710fu-keys=1
 |---|---|---|
 | **Touchscreen** (`Tb710fuInput`) | `tb710fu-touch=1..3` (`1`=snapshot, `2`=engine, `3`=full active) | Prelinked; enabled in `pl94-5g-srgb-input`. |
 | **Side Keys** (`Tb710fuInput`) | `tb710fu-keys=1` (`0`=off, `1`=on) | Prelinked; enabled in `pl94-5g-srgb-input`. |
+| **RTC** (`Tb710fuInput`) | `tb710fu-rtc=0` turns it off (default `1`) | PMK8550 counter, read-only; calendar at boot and wake. Not hardware-verified. |
 | **Backlight / Thermal / Platform** (`Tb710fuPlatformServices`) | `backlight=1` / `thermal=1` / `platform-svc=1` (see `package/Tb710fuPlatformServices/Tb710fuPlatformStage.h`) | Prelinked; default off, ready for staged hardware verification. |
 | **Audio** (`Tb710fuAudio`) | `audio=1..12` (plus optional `audio-rate`, `audio-tdm-*`, `audio-gpr-*`) | Prelinked; default off, ready for staged hardware verification. |
 | **Wi-Fi 7** (`Tb710fuWifi`) | `wifi=1..5` (optional `wifi-smmu-bank=N`) | Prelinked; default off, ready for staged hardware verification. |

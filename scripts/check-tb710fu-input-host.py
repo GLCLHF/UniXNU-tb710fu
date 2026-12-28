@@ -26,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DEVICE = Path(__import__('os').environ.get('UNIXNU_DEVICE', ROOT)).resolve()
 PACKAGE = DEVICE / 'package/Tb710fuInput'
 TESTS = PACKAGE / 'host/Tb710fuInputHostTests.c'
+RTC_TESTS = PACKAGE / 'host/Tb710fuRtcHostTests.c'
+RTC_SOURCES = [PACKAGE / 'Tb710fuRtcCore.c', PACKAGE / 'Tb710fuSpmi.c']
 PROBE = PACKAGE / 'Tb710fuInputProbe.cpp'
 OUT = ROOT / 'build/tb710fu-input-host'
 
@@ -174,6 +176,21 @@ def check_probe_contract():
     return checks
 
 
+def check_rtc(cc):
+    binary = OUT / 'tb710fu-rtc-host-tests'
+    command = [*cc, *CFLAGS, '-I', str(PACKAGE), str(RTC_TESTS), *map(str, RTC_SOURCES), '-o', str(binary)]
+    built = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if built.returncode:
+        raise SystemExit(built.stdout[-6000:])
+    run = subprocess.run([str(binary)], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    binary.unlink(missing_ok=True)
+    print(run.stdout, end='')
+    if run.returncode:
+        raise SystemExit(f'RTC host tests failed ({run.returncode})')
+    return {'checks': run.stdout.strip(),
+            'sources': {str(path.relative_to(DEVICE)): sha(path) for path in [RTC_TESTS, *RTC_SOURCES]}}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kernel', type=Path, default=KERNEL_IMAGE,
@@ -208,6 +225,7 @@ def main():
         'result': 'PASS',
         'checks': tested.stdout.strip(),
         'probe_contract': check_probe_contract(),
+        'rtc': check_rtc(compiler()),
     }
     if args.kernel.is_file():
         report['hid_slots'] = check_slots(args.kernel)

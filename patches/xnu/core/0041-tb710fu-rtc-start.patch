@@ -1,0 +1,37 @@
+Subject: [PATCH] TB710FU: start the PMK8550 RTC before the calendar
+
+Origin-Commit: none (new)
+Upstream-Ref: UniXNU/ArmDTPlatform@e8bd8d5de395c6cbc00d762c1bef57dbd15a448d (armdt_platform_clock_register)
+Reason: register the board clock before IOKitInitializeTime() reads it, and apply the stored
+counter offset once Data is mounted, before launchd runs.
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 0ac5c71..3f946e7 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -788,6 +788,10 @@ bsd_init(void)
+ 	/*
+ 	 * Initialize the calendar.
+ 	 */
++#if defined(XNU_TB710FU_INPUT) && XNU_TB710FU_INPUT
++	extern void tb710fu_rtc_start(void);
++	tb710fu_rtc_start();
++#endif
+ 	bsd_init_kprintf("calling IOKitInitializeTime\n");
+ 	IOKitInitializeTime();
+ 
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 58ada1c..26ea7fe 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9742,6 +9742,10 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ 	extern int native_boot_watchdog_policy_apply(proc_t, user_addr_t);
+ 	if (!error) (void)native_boot_watchdog_policy_apply(p, scratch);
+ #endif
++#if defined(XNU_TB710FU_INPUT) && XNU_TB710FU_INPUT
++	extern void tb710fu_rtc_data_ready(void);
++	if (!error) tb710fu_rtc_data_ready();
++#endif
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;
