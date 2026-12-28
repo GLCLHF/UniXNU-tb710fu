@@ -4,6 +4,7 @@
 Origin-Commit: breezeczz/UniXNU-caihong@53670d21 (scripts/prelink_pad_kernel.py)
 Upstream-Ref: UniXNU/UniXNU@main (profiles/os/macos-27.3-26C5035r/profile.toml)
 """
+import json
 from pathlib import Path
 import runpy
 import sys
@@ -53,6 +54,33 @@ module.__file__ = str(path)
 sys.modules[module.__name__] = module
 patched = source.replace(rebind_anchor, fairplay_interior, 1)
 exec(compile(patched, str(path), "exec"), module.__dict__)
+
+# Site bindings of builds the pinned XnuPrelink has no fixture for (scripts/data). Its own
+# reader ignores "addend", so these are resolved here.
+# Upstream-Ref: UniXNU/XnuPrelink@a16e1e59edf494ceb82bf96279b5aa942d7d89e2
+import fileset_emit
+
+pinned_sites = fileset_emit.reviewed_sites
+
+
+def reviewed_sites(inputs, native, collection_slide):
+    sites = pinned_sites(inputs, native, collection_slide)
+    names = {name: address for address, symbols in native.symbols().items() for name in symbols}
+    for fixture in sorted((tree / "scripts/data").glob("fileset-*-symbols.json")):
+        record = json.loads(fixture.read_text())
+        if record["inputs"] != {key: inputs[key] for key in ("kernelcache_sha256", "entry")}:
+            continue
+        for entry in record["sites"]:
+            site = (int(entry["site"], 16) + collection_slide) & fileset_emit.MASK64
+            sites[site] = names[entry["native_symbol"]] + entry.get("addend", 0)
+    # Without this binding AMFI reads the 4 KiB page shift and panics at the first launchd exec,
+    # while the prelink still reports a complete mapping.
+    if names["_unixnu_kernel_stack_shift"] not in sites.values():
+        raise SystemExit(f"No reviewed AMFI stack-shift site for kernelcache {inputs['kernelcache_sha256']}")
+    return sites
+
+
+fileset_emit.reviewed_sites = reviewed_sites
 
 # Inject upstream macOS 27.3 FairPlayIOKit + AppleCredentialManager roots
 # (with AppleSEPManager / IOSlaveProcessor excluded) if not already present.
