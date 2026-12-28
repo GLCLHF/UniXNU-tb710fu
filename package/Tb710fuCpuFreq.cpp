@@ -230,6 +230,7 @@ uint32_t gPerfWiLevel[kDomains] = {};
 uint32_t gPerfUiLevel[kDomains] = {};
 uint32_t gPerfInLevel[kDomains] = {};
 uint32_t gScreenOffCached = 0;
+uint32_t gSleepQuiesceGen = 0; // bumped when sleep drops the votes behind the governor
 uint64_t gWiActiveEnd = 0;
 uint64_t gWiMaxHoldAbs = 0;
 struct alignas(64) PerfCswCounter {
@@ -834,7 +835,8 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
                 uint64_t *) {
     if (cpu_id >= kCpus || !oncore) return;
     __atomic_fetch_add(&gPerfCswCount[cpu_id].value, 1ull, __ATOMIC_RELAXED);
-    if (__atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED)) return;
+    if (__atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&sheng_system_sleeping, __ATOMIC_RELAXED)) return;
     const unsigned d = gCpuDomain[cpu_id];
     if (d >= kDomains || !__atomic_load_n(&gPerfDomainReady[d], __ATOMIC_ACQUIRE)) return;
 
@@ -1089,6 +1091,7 @@ void governorThread(void *, wait_result_t) {
     bool l3Ready = false;
     unsigned curL3 = 0;
     unsigned downL3 = 0;
+    uint32_t sleepGen = __atomic_load_n(&gSleepQuiesceGen, __ATOMIC_ACQUIRE);
 
     uint64_t frameAbs = 0, frameEnd = 0, interactionAbs = 0, highFpsEnd = 0;
     int mode = -1;
@@ -1142,6 +1145,13 @@ void governorThread(void *, wait_result_t) {
         const bool screenOff = tb710fu_backlight_is_off();
         __atomic_store_n(&gScreenOffCached, screenOff ? 1u : 0u, __ATOMIC_RELAXED);
         if (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u) { lastT = mach_absolute_time(); continue; }
+        // Sleep left L3 at level 0; start from there or an unchanged want never raises it.
+        const uint32_t quiesceGen = __atomic_load_n(&gSleepQuiesceGen, __ATOMIC_ACQUIRE);
+        if (quiesceGen != sleepGen) {
+            sleepGen = quiesceGen;
+            curL3 = 0;
+            downL3 = 0;
+        }
         const uint64_t t = mach_absolute_time();
         const uint64_t dt = t - lastT;
         lastT = t;
@@ -1764,6 +1774,7 @@ extern "C" void tb710fu_cpufreq_sleep_quiesce(void) {
     IOLockLock(gLock);
     for (unsigned d = 0; d < kDomains; ++d) { if (gDomain[d].va && gLevels[d].count) setDomainLevel(d, 0); }
     if (gL3.va && gL3Levels.count) setL3Level(0);
+    __atomic_add_fetch(&gSleepQuiesceGen, 1u, __ATOMIC_RELEASE);
     IOLockUnlock(gLock);
     if (gDdr.ready && gDdr.curLevel != 0u) (void)sendCpuDdrVote(0u);
 }
