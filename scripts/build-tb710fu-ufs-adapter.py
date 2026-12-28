@@ -24,6 +24,10 @@ PATCHES = (
     ROOT / 'patches/ufs/0015-tb710fu-atomic-slot-count.patch',
     ROOT / 'patches/ufs/0016-tb710fu-stream-prdt.patch',
     ROOT / 'patches/ufs/0017-tb710fu-read-pipeline-4k.patch',
+    ROOT / 'patches/ufs/0018-tb710fu-prdt-4k-translation-fixture.patch',
+    ROOT / 'patches/ufs/0019-tb710fu-drain-pipelined-reads-on-remap.patch',
+    ROOT / 'patches/ufs/0020-tb710fu-window-read-ahead.patch',
+    ROOT / 'patches/ufs/0021-tb710fu-ufs-telemetry.patch',
 )
 
 
@@ -67,7 +71,7 @@ def run_host_tests(stage, output_dir, patches=PATCHES):
     version = subprocess.check_output([*compiler, '--version'], text=True).strip()
     report = {'compiler': version, 'upstream_revision': PIN, 'tests': [],
               'board_patches': [{'path': str(p.relative_to(ROOT)), 'sha256': sha(p)} for p in patches]}
-    for name in ('SmmuTakeover', 'RootCommands'):
+    for name in ('SmmuTakeover', 'RootCommands', 'RootWindowRead'):
         source = stage / 'tests' / f'{name}.cpp'
         executable = stage / f'{name}-host-test'
         command = [*compiler, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
