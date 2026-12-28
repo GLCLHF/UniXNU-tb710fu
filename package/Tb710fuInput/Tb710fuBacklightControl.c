@@ -6,6 +6,8 @@
 #include "Tb710fuBacklightControl.h"
 #include "Tb710fuInput.h"
 
+extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size);
+
 static int panel_brightness_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp;
@@ -153,3 +155,65 @@ static int pogo_attached_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pogo_attached,
     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, pogo_attached_sysctl, "I", "TB710FU Pogo keyboard plug sensor GPIO81 (1=attached 0=detached -1=unmapped)");
+
+static int power_text_out(struct sysctl_req *req, char *text, int length, size_t size)
+{
+    if (length < 0) return EIO;
+    if ((size_t)length >= size) length = (int)size - 1;
+    return SYSCTL_OUT(req, text, (size_t)length + 1);
+}
+
+static int sleep_stats_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    char text[512] = {0};
+    return power_text_out(req, text, tb710fu_sleep_stats_text(text, sizeof(text)), sizeof(text));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sleep_stats_sysctl, "A", "TB710FU system sleep counters and last wake reason");
+
+static int rpmh_stats_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    char text[384] = {0};
+    return power_text_out(req, text, tb710fu_rpmh_stats_text(text, sizeof(text)), sizeof(text));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_rpmh_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, rpmh_stats_sysctl, "A", "TB710FU AOSS sleep statistics (aosd, cxsd, ddr)");
+
+static int idle_stats_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    char text[512] = {0};
+    return power_text_out(req, text, (int)armcpu_stats_row(1u, text, sizeof(text)), sizeof(text));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_idle_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, idle_stats_sysctl, "A", "TB710FU PSCI CPU_SUSPEND idle counters");
+
+static int sleep_display_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)arg1;
+    (void)arg2;
+    int val = tb710fu_sleep_display_get();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 2) return EINVAL;
+    tb710fu_sleep_display_set(val);
+    return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_display,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sleep_display_sysctl, "I", "TB710FU display in system sleep (0=untouched 1=panel off 2=also stop DPU fetch)");

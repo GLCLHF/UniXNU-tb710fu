@@ -203,6 +203,7 @@
 
 #define TB710FU_KEY_DEBOUNCE_MS     15u                  /* volume-up debounce-interval */
 #define TB710FU_KEY_POLL_MS         20u
+#define TB710FU_KEY_DARK_POLL_MS    50u                  /* panel off, nothing pressed or pending */
 
 /* ---- Pin-function read-back values (sm8650.dtsi pinctrl bindings) ---- */
 #define TB710FU_TLMM_FUNC_MASK      0xFu

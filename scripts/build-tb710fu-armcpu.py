@@ -110,9 +110,9 @@ def transform_armcpu(text):
         # after reading IAR1 so active priority drops and does not block timer/wake IRQs.
         ('  if (id < 1020) { __asm__ volatile ("msr icc_eoir1_el1, %0\\n\\tisb" :: "r" (id) : "memory"); }',
          '  if (id < 1020 || id >= 8192) { __asm__ volatile ("msr icc_eoir1_el1, %0\\n\\tisb" :: "r" (id) : "memory"); }'),
-        # Allow board->should_wake timer ticks (20 ms / 50 Hz) to arm sleep even when
-        # wake_spi_count == 0 and gSleepWakeAfterS == 0. Matches Tb710fuWakeFilter's
-        # 2-sample 20 ms debounce contract so quick power-button taps are never missed.
+        # Allow board->should_wake timer ticks (125 ms / 8 Hz) to arm sleep even when
+        # wake_spi_count == 0 and gSleepWakeAfterS == 0. Tb710fuWakeFilter needs two
+        # pressed samples, so the power key has to be held for up to 250 ms to wake.
         ('  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER) {\n'
          '    st.unarmed = st.unarmed + 1;\n'
          '    st.last_reason = ArmcpuWakeNone;\n'
