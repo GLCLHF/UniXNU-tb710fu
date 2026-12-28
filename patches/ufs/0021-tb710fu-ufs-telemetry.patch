@@ -1,0 +1,206 @@
+Subject: [PATCH] tb710fu: report the UFS link, queue and verification time
+Origin-Commit: none (original)
+Upstream-Ref: UniXNU/ShengUfs@8f7ea0f20edef952a62233275c2e1ac659f281e2
+
+kern.tb710fu_ufs_link reads local UniPro attributes with DME_GET, once. It
+sets nothing. kern.tb710fu_ufs_stats adds the read/verify/table time split and
+corecrypto's SHA-256 implementation id to native_ufs_stats_text.
+kern.tb710fu_ufs_readahead and kern.tb710fu_ufs_spin_slots switch the window
+read-ahead and the sleep threshold at run time; the threshold stays at 3.
+
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index 004c207aa28b14b53b2c09a38fc8bde8996ff67e..5618c2ce6f48cac8a37e29cec0e611bd5b77ddaa 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -7,6 +7,13 @@
+ #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
+ #include <IOKit/storage/IOStorageProtocolCharacteristics.h>
+ #include <libkern/crypto/sha2.h>
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wextern-c-compat"   // an empty struct in corecrypto's C header
++#include <libkern/crypto/crypto_internal.h>
++#pragma clang diagnostic pop
++#include <corecrypto/ccdigest.h>
++#include <sys/errno.h>
++#include <sys/sysctl.h>
+ #include <vm/vm_kern.h>
+ #include <vm/vm_map.h>
+ /* Newer XNU keeps the kernel memory and map protection interfaces in these headers. */
+@@ -1031,6 +1038,7 @@ static bool hostInterruptMode (void) { return gIrqMode && !gHostPanic; }
+ static uint64_t gSpinTicks = 0;
+ static uint32_t gSpinTicksUs = ~0U;
+ static uint32_t gWaitMode = kUfsWaitSpin;   // boot-arg native-ufs-wait (CompletionWait.h)
++static int gSpinSlots = 3;   // with this many slots taken a wait sleeps at once; native-ufs-spin-slots, kern.tb710fu_ufs_spin_slots
+ // Completion wait statistics, for the log (native_ufs_stats_text).
+ // A paced pause is IODelay (2). XNU's delay spins only when the delay is shorter than the idle exit latency the CPU was registered with
+ // (ml_delay_should_spin, from ml_processor_info_t.powergate_latency); on a CPU registered without one it blocks the thread on a timer,
+@@ -1056,7 +1064,8 @@ static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started)
+   const bool canBlock = preemption_enabled ();   // interrupts on and preemption level 0
+   // A stale read after a migration only moves the switch to sleeping by one pause.
+   const bool preemptPending = canBlock && (*ast_pending () & AST_PREEMPTION) != 0;
+-  const uint64_t effSpinTicks = (__atomic_load_n (&gSlotsBusy, __ATOMIC_RELAXED) >= 3U) ? 0ULL : gSpinTicks;
++  const uint64_t effSpinTicks = (__atomic_load_n (&gSlotsBusy, __ATOMIC_RELAXED) >=
++                                 static_cast<uint32_t> (__atomic_load_n (&gSpinSlots, __ATOMIC_RELAXED))) ? 0ULL : gSpinTicks;
+   const UfsWaitStep step = ufsWaitStep (gWaitMode, hostInterruptMode (), canBlock, preemptPending, now - started, effSpinTicks);
+   if (step == UfsWaitStep::Spin) {
+     __builtin_arm_wfe ();
+@@ -1139,6 +1148,9 @@ static void hostEnableInterrupt (void)
+   uint32_t mode = kUfsWaitSpin, spinUs = 0;
+   if (PE_parse_boot_argn ("native-ufs-wait", &mode, sizeof (mode)) && mode <= kUfsWaitSleep) gWaitMode = mode;
+   if (PE_parse_boot_argn ("native-ufs-spin-us", &spinUs, sizeof (spinUs))) gSpinUs = spinUs;
++  int spinSlots = 0;
++  if (PE_parse_boot_argn ("native-ufs-spin-slots", &spinSlots, sizeof (spinSlots)) && spinSlots >= 1 &&
++      spinSlots <= static_cast<int> (kSlots) + 1) gSpinSlots = spinSlots;
+   if (armcpu_spi_attach (kUfsIrq, false, hostInterrupt, nullptr, nullptr, nullptr) != kIOReturnSuccess) return;
+   hostWrite (0x24, 1);                      // UTRCE only
+   if (armcpu_spi_mask (kUfsIrq, false) != kIOReturnSuccess) { hostWrite (0x24, 0); return; }
+@@ -2146,10 +2158,11 @@ static bool readPolicyTable (const char *window, uint8_t *table, uint64_t tableB
+   }
+   return true;
+ }
+-// Time spent hashing/verifying and reading from the UFS transport, in generic-timer ticks (diagnostic only).
++// Time spent hashing/verifying and reading from the UFS transport, in mach_absolute_time ticks (diagnostic only).
+ volatile uint64_t native_ufs_verify_ticks = 0, native_ufs_read_ticks = 0;
+-static inline uint64_t timerTicks (void) {uint64_t v; __asm__ volatile ("isb\n\tmrs %0, cntpct_el0" : "=r" (v)); return v;}
+-static int gWindowReadAhead = 1;   // 0: one read at a time per window request
++static inline uint64_t timerTicks (void) { return mach_absolute_time (); }
++volatile uint64_t native_ufs_table_ticks = 0;   // the part of the verify time spent reading hash table pages
++static int gWindowReadAhead = 1;   // native-ufs-readahead=0 or kern.tb710fu_ufs_readahead=0: one read at a time per window request
+ volatile uint32_t native_ufs_integrity_failures = 0;
+ 
+ // Table pages of header-only policies are cached (VerifiedTableCache.h) unless native-vroot-cache=0, which keeps every
+@@ -2167,7 +2180,10 @@ struct VrootKernelOps {
+   void wakeup (void *event) { IOLockWakeup (gVrootLock, event, false); }
+   // Straight to the transport: the table object is not a window, so this read never needs a verified read or an allocation.
+   bool readPage (const VrootTable &table, uint64_t page, void *dst) {
+-    return hostRead4k (0, table.firstLba + page, 1, dst) == kIOReturnSuccess;
++    const uint64_t t0 = timerTicks ();
++    const bool ok = hostRead4k (0, table.firstLba + page, 1, dst) == kIOReturnSuccess;
++    __atomic_fetch_add (&native_ufs_table_ticks, timerTicks () - t0, __ATOMIC_RELAXED);
++    return ok;
+   }
+   bool sha256 (const void *data, size_t bytes, uint8_t out[32]) { return vr_xnu_crypto.sha256 (data, bytes, out) != 0; }
+ };
+@@ -2678,6 +2694,114 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
+             vtHits, vtMisses, vtReads, vtEvictions, vtWaits, vtFailures, vtPages, vtWiredKiB);
+ }
+ 
++// ---- Read-only telemetry -------------------------------------------------------------------------------------------
++// kern.tb710fu_ufs_link: the link as the boot firmware left it. Local UniPro attributes by DME_GET only (Linux include/ufs/unipro.h);
++// nothing is set and no peer attribute is read. The first refused command ends the row. The commands run once, on the first read of
++// the sysctl, and later reads return the same row: this driver never changes the link.
++static size_t ufsLinkText (char *out, size_t size)
++{
++  static const struct { const char *name; uint32_t attribute; } fields[] = {
++    { "txgear", 0x1568 }, { "rxgear", 0x1583 }, { "series", 0x156a }, { "pwrmode", 0x1571 }, { "txlanes", 0x1560 },
++    { "rxlanes", 0x1580 }, { "txconnected", 0x1561 }, { "rxconnected", 0x1581 }, { "maxrxhsgear", 0x1587 },
++    { "txterm", 0x1569 }, { "rxterm", 0x1584 }, { "txadapt", 0x15d4 },
++  };
++  size_t used = static_cast<size_t> (scnprintf (out, size, "ver=%x cap=%x ahit=%x", read32 (gHost.hc, 0x08), read32 (gHost.hc, 0x00),
++                                                read32 (gHost.hc, 0x18)));
++  for (const auto &field : fields) {
++    uint32_t value = 0;
++    const bool ok = native_ufs_dme_get (field.attribute, 0, &value) != 0;
++    used += static_cast<size_t> (scnprintf (out + used, size - used, ok ? " %s=%u" : " %s=error:%x", field.name, value));
++    if (!ok) break;
++  }
++  return used;
++}
++
++// kern.tb710fu_ufs_stats: native_ufs_stats_text, then the window read time split and the slot pool.
++//   sha     corecrypto's id of the SHA-256 in use: 1 portable C, 2 ARMv8 instructions, 3 NEON (corecrypto/cc_impl.h)
++//   read, verify, table   ms window requests waited for data, spent in block checks, and of those in hash table page reads
++//   store   Data store reads and their ms;   ahead  window reads issued ahead
++static size_t ufsStatsText (char *out, size_t size)
++{
++  const auto ms = [] (uint64_t ticks) { uint64_t ns = 0; absolutetime_to_nanoseconds (ticks, &ns); return static_cast<unsigned long long> (ns / 1000000); };
++  const auto count = [] (const volatile uint64_t &value) { return static_cast<unsigned long long> (__atomic_load_n (&value, __ATOMIC_RELAXED)); };
++  native_ufs_stats_text (out, size);
++  size_t used = strlen (out);
++  used += static_cast<size_t> (scnprintf (out + used, size - used,
++            " sha=%d read=%llums verify=%llums table=%llums store=%llu/%llums ahead=%llu slots=%u peak=%u slotwaits=%llu irqmode=%u",
++            static_cast<int> (g_crypto_funcs->ccsha256_di->impl), ms (count (native_ufs_read_ticks)), ms (count (native_ufs_verify_ticks)),
++            ms (count (native_ufs_table_ticks)), count (native_ufs_store_rd_ops), ms (count (native_ufs_store_rd_ticks)),
++            count (gReadAheads), gSlotCount, gSlotsPeak, static_cast<unsigned long long> (gSlotWaits), native_ufs_irq_mode));
++  return used;
++}
++
++static int ufsTextControl (struct sysctl_oid *, void *link, int, struct sysctl_req *req)
++{
++  constexpr size_t kText = 2048;
++  char *text = static_cast<char *> (IOMallocZeroData (kText));
++  if (!text) return ENOMEM;
++  size_t used;
++  if (link) {
++    static char row[512];
++    static size_t rowBytes = 0;
++    static uint32_t state = 0;   // 0 not read, 1 being read, 2 kept
++    uint32_t unread = 0;
++    if (gHost.ready && __atomic_compare_exchange_n (&state, &unread, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++      rowBytes = ufsLinkText (row, sizeof (row));
++      __atomic_store_n (&state, 2U, __ATOMIC_RELEASE);
++    }
++    const bool kept = __atomic_load_n (&state, __ATOMIC_ACQUIRE) == 2;
++    used = kept ? rowBytes : static_cast<size_t> (scnprintf (text, kText, "not ready"));
++    if (kept) memcpy (text, row, rowBytes);
++  } else {
++    used = ufsStatsText (text, kText);
++  }
++  const int error = SYSCTL_OUT (req, text, used + 1);
++  IOFreeData (text, kText);
++  return error;
++}
++
++static int ufsIntControl (struct sysctl_oid *oid, void *value, int limit, struct sysctl_req *req)
++{
++  int *setting = static_cast<int *> (value);
++  int wanted = __atomic_load_n (setting, __ATOMIC_RELAXED);
++  const int error = sysctl_handle_int (oid, &wanted, 0, req);
++  if (error || !req->newptr) return error;
++  if (wanted < (setting == &gSpinSlots ? 1 : 0) || wanted > limit) return EINVAL;
++  __atomic_store_n (setting, wanted, __ATOMIC_RELAXED);
++  return 0;
++}
++
++static void ufsRegisterControls (void)
++{
++  static struct sysctl_oid oids[4];
++  static bool registered = false;
++  if (registered) return;
++  registered = true;
++  int ahead = 1;
++  if (PE_parse_boot_argn ("native-ufs-readahead", &ahead, sizeof (ahead)) && ahead == 0) gWindowReadAhead = 0;
++  const struct { const char *name; unsigned kind; void *arg1; int arg2; int (*handler) (struct sysctl_oid *, void *, int, struct sysctl_req *);
++                 const char *format, *description; } controls[4] = {
++    { "tb710fu_ufs_link", CTLTYPE_STRING | CTLFLAG_RD, &gHost, 0, ufsTextControl, "A", "UFS link attributes, read only" },
++    { "tb710fu_ufs_stats", CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, ufsTextControl, "A", "UFS command and window statistics" },
++    { "tb710fu_ufs_readahead", CTLTYPE_INT | CTLFLAG_RW, &gWindowReadAhead, 1, ufsIntControl, "I", "Read one piece ahead in a root window request" },
++    { "tb710fu_ufs_spin_slots", CTLTYPE_INT | CTLFLAG_RW, &gSpinSlots, static_cast<int> (kSlots) + 1, ufsIntControl, "I",
++      "Slots in use from which a completion wait sleeps at once" },
++  };
++  for (unsigned i = 0; i < 4; ++i) {
++    oids[i].oid_parent = &sysctl__kern_children;
++    oids[i].oid_number = OID_AUTO;
++    oids[i].oid_kind = static_cast<int> (controls[i].kind | CTLFLAG_LOCKED | CTLFLAG_OID2);
++    oids[i].oid_arg1 = controls[i].arg1;
++    oids[i].oid_arg2 = controls[i].arg2;
++    oids[i].oid_name = controls[i].name;
++    oids[i].oid_handler = controls[i].handler;
++    oids[i].oid_fmt = controls[i].format;
++    oids[i].oid_descr = controls[i].description;
++    oids[i].oid_version = SYSCTL_OID_VERSION;
++    sysctl_register_oid (&oids[i]);
++  }
++}
++
+ void NativeUfsBlock::free ()
+ {
+ #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+@@ -3057,6 +3181,7 @@ bool NativeUfs::startRoot (IOService *provider)
+     return false;
+   }
+   native_ufs_root_step = 2;
++  ufsRegisterControls ();
+   RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
+   if (!layout || !findRootLayout (layout, &why)) {
+     rootDiagnosticFailure (layout ? why : "root layout allocation failed");

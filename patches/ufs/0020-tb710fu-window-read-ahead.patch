@@ -1,0 +1,331 @@
+Subject: [PATCH] tb710fu: overlap reading and verifying in root window requests
+Origin-Commit: none (original)
+Upstream-Ref: UniXNU/ShengUfs@8f7ea0f20edef952a62233275c2e1ac659f281e2
+
+A window request read 128 KiB, hashed its 32 blocks and copied them before it
+sent the next read, so the device idled during every check. Issue the next
+piece's read first, into a second buffer. Checks, their order and the rule
+that only verified bytes are copied do not change. Reads only.
+
+The block count limit was given in 4096-byte blocks but is counted in the
+device's 512-byte sectors, which cut requests at 512 KiB. The 4096-byte
+segment alignment does not apply to a device that copies from its own buffers.
+
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index 7a542f772c2e0ae12066bcd195f65f15d2724f57..004c207aa28b14b53b2c09a38fc8bde8996ff67e 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -1969,6 +1969,19 @@ class NativeUfsBlock : public IOBlockStorageDevice {
+     IOLockUnlock (windowLock);
+     return bounces[k];
+   }
++  // A second buffer for one request, only while more than half are free, so it never makes another request wait.
++  uint8_t *trySpareBounce ()
++  {
++    uint8_t *buffer = nullptr;
++    IOLockLock (windowLock);
++    if (__builtin_popcount (bounceFree) > static_cast<int> (kBounces / 2)) {
++      const unsigned k = static_cast<unsigned> (__builtin_ctz (bounceFree));
++      bounceFree &= ~(1U << k);
++      buffer = bounces[k];
++    }
++    IOLockUnlock (windowLock);
++    return buffer;
++  }
+   void giveBounce (uint8_t *buffer)
+   {
+     IOLockLock (windowLock);
+@@ -2136,6 +2149,7 @@ static bool readPolicyTable (const char *window, uint8_t *table, uint64_t tableB
+ // Time spent hashing/verifying and reading from the UFS transport, in generic-timer ticks (diagnostic only).
+ volatile uint64_t native_ufs_verify_ticks = 0, native_ufs_read_ticks = 0;
+ static inline uint64_t timerTicks (void) {uint64_t v; __asm__ volatile ("isb\n\tmrs %0, cntpct_el0" : "=r" (v)); return v;}
++static int gWindowReadAhead = 1;   // 0: one read at a time per window request
+ volatile uint32_t native_ufs_integrity_failures = 0;
+ 
+ // Table pages of header-only policies are cached (VerifiedTableCache.h) unless native-vroot-cache=0, which keeps every
+@@ -2491,13 +2505,15 @@ bool NativeUfsBlock::start (IOService *provider)
+   OSSafeReleaseNULL (characteristics);
+   setProperty ("IOMaximumByteCountRead", 4ULL * 1024ULL * 1024ULL, 64);
+   setProperty ("IOMaximumByteCountWrite", 4ULL * 1024ULL * 1024ULL, 64);
+-  setProperty ("IOMaximumBlockCountRead", 1024ULL, 64);
+-  setProperty ("IOMaximumBlockCountWrite", 1024ULL, 64);
++  // In 512-byte sectors, the size reportBlockSize gives: 4 MiB, as the byte counts above.
++  setProperty ("IOMaximumBlockCountRead", 8192ULL, 64);
++  setProperty ("IOMaximumBlockCountWrite", 8192ULL, 64);
+   setProperty ("IOMaximumSegmentCountRead", 256ULL, 64);
+   setProperty ("IOMaximumSegmentCountWrite", 256ULL, 64);
+   setProperty ("IOMaximumSegmentByteCountRead", 256ULL * 1024ULL, 64);
+   setProperty ("IOMaximumSegmentByteCountWrite", 256ULL * 1024ULL, 64);
+-  setProperty ("IOMinimumSegmentAlignmentByteCount", 4096ULL, 64);
++  // Verified data is copied from the window's own buffers, so the caller's memory needs only the family's 4-byte alignment. A page
++  // alignment here sends uncached reads into buffers off a page boundary through the page cache (cluster_read_direct).
+   online = true;
+   registerService ();
+   return true;
+@@ -2560,6 +2576,16 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+ #endif
+       return kIOReturnSuccess;
+     }
++    UfsReadAhead ahead[2];
++    bool begin (unsigned k, uint64_t lba, uint32_t blocks, void *out) {
++      return hostReadAheadBegin (&ahead[k], 0, lba, blocks, out);
++    }
++    IOReturn finish (unsigned k, uint64_t lba, uint32_t blocks, void *out, bool wanted) {
++      const uint64_t t0 = timerTicks ();
++      const IOReturn r = hostReadAheadFinish (&ahead[k], 0, lba, blocks, out, wanted);
++      __atomic_fetch_add (&native_ufs_read_ticks, timerTicks () - t0, __ATOMIC_RELAXED);
++      return r;
++    }
+     uint64_t copy (uint64_t offset, const void *data, uint64_t length) {
+       uint64_t copied = buffer->writeBytes (offset, data, length);
+       if (copied == length) __atomic_fetch_add (&native_ufs_block_reads, 1, __ATOMIC_RELAXED);
+@@ -2569,10 +2595,13 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+ #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+     , &verified, &table
+ #endif
++    , {}
+   };
+   const uint64_t entered = mach_absolute_time ();
+   uint8_t *bounce = takeBounce ();
+-  UfsWindowResult outcome = ufsReadWindow (operations, absolute, bytes, block, count, bounce);
++  uint8_t *spare = count * 512 > kDataMax && __atomic_load_n (&gWindowReadAhead, __ATOMIC_RELAXED) ? trySpareBounce () : nullptr;
++  UfsWindowResult outcome = ufsReadWindowAhead (operations, absolute, bytes, block, count, bounce, spare);
++  if (spare) giveBounce (spare);
+   giveBounce (bounce);
+   __atomic_fetch_add (&gWindowRequests, 1, __ATOMIC_RELAXED);
+   __atomic_fetch_add (&gWindowBytes, outcome.done, __ATOMIC_RELAXED);
+diff --git a/RootCommands.h b/RootCommands.h
+index 73b92b81e8517923f79d43accc6691d53952f01e..d35354ffa9d408a8839c59f7b52518720df2b10d 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -652,6 +652,54 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
+   return hostRead4kSequential (lun, lba, blocks, dst);
+ }
+ 
++// One read issued ahead of the piece its caller works on. The caller may block for another slot while it holds this one (a
++// verified-root table page read), so all callers together hold at most a quarter of the slots: a blocked caller always waits
++// for a slot whose holder only waits for the device.
++struct UfsReadAhead {
++  UfsSlot slot;
++  uint64_t deadline;
++  uint32_t scsi;
++};
++static volatile uint32_t gReadAheadHeld = 0;
++static volatile uint64_t gReadAheads = 0;   // reads issued ahead, for the log
++
++// False when nothing was issued (no free slot, a buffer that needs staging, a refused command): the caller reads as usual.
++// After true, hostReadAheadFinish must run before dst is reused.
++static bool hostReadAheadBegin (UfsReadAhead *ahead, uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
++{
++  if (!gHost.ready || !dst || !blocks || blocks > kXferMax / kUfsBlockBytes ||
++      lba > 0xffffffffULL - (blocks - 1)) return false;
++  const uint32_t bytes = blocks * kUfsBlockBytes;
++  const unsigned prds = hostBuildPrdsToTable (dst, bytes, nullptr);
++  if (!prds) return false;
++  bool pooled = false;
++  if (__atomic_add_fetch (&gReadAheadHeld, 1, __ATOMIC_RELAXED) > gSlotCount / 4 || !hostSlotTryTake (&ahead->slot, &pooled)) {
++    __atomic_sub_fetch (&gReadAheadHeld, 1, __ATOMIC_RELAXED);
++    return false;
++  }
++  const uint8_t cdb[10] = { 0x28, 0, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
++                            0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
++  if (hostScsiIssue (ahead->slot, lun, cdb, 10, 2, bytes, 10000000, &ahead->deadline, &ahead->scsi, nullptr, prds, dst) !=
++      kIOReturnSuccess) {
++    hostSlotGive (ahead->slot, true);
++    __atomic_sub_fetch (&gReadAheadHeld, 1, __ATOMIC_RELAXED);
++    return false;
++  }
++  __atomic_fetch_add (&gDirectCommands, 1, __ATOMIC_RELAXED);
++  __atomic_fetch_add (&gReadAheads, 1, __ATOMIC_RELAXED);
++  return true;
++}
++
++// Waits for the command and gives its slot back. A BUSY or TASK SET FULL answer is read again unless the data is not wanted.
++static IOReturn hostReadAheadFinish (UfsReadAhead *ahead, uint8_t lun, uint64_t lba, uint32_t blocks, void *dst, bool wanted)
++{
++  const IOReturn status = hostScsiAwait (ahead->slot, lun, blocks * kUfsBlockBytes, ahead->deadline, &ahead->scsi, dst, 2);
++  hostSlotGive (ahead->slot, true);
++  __atomic_sub_fetch (&gReadAheadHeld, 1, __ATOMIC_RELAXED);
++  if (wanted && hostRetryable (status, ahead->scsi, 0)) return hostRead4k (lun, lba, blocks, dst);
++  return status;
++}
++
+ // ---- Persistent store and log windows ------------------------------------------------------------------------------
+ // The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
+ // each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the
+diff --git a/RootWindowRead.h b/RootWindowRead.h
+index 6e927070880b80b3fa6bd539b03d814e928d31a0..0352ff314265906d15ab649eb70078b256a32cd0 100644
+--- a/RootWindowRead.h
++++ b/RootWindowRead.h
+@@ -52,3 +52,52 @@ static UfsWindowResult ufsReadWindow (Ops &ops, uint64_t absolute, uint64_t byte
+   }
+   return result;
+ }
++
++// The same reader with the next piece's read already running while a piece is verified and copied. Each piece keeps its own
++// buffer from its read to its copy, and pieces are verified and copied in order by this thread. `spare` is a second buffer of
++// kDataMax bytes, or null to read one piece at a time. Ops adds:
++//   bool begin (unsigned k, lba, blocks, out)                    start read k (0 or 1); false: nothing was started
++//   IOReturn finish (unsigned k, lba, blocks, out, bool wanted)  wait for read k; runs once for each started read
++template <class Ops>
++static UfsWindowResult ufsReadWindowAhead (Ops &ops, uint64_t absolute, uint64_t bytes, uint64_t block, uint64_t count,
++                                          uint8_t *bounce, uint8_t *spare)
++{
++  if (!spare) return ufsReadWindow (ops, absolute, bytes, block, count, bounce);
++  if (!bounce || !ufsWindowGeometry (absolute, bytes) || !count || block >= bytes / 512 || count > bytes / 512 - block)
++    return { kIOReturnBadArgument, 0 };
++  const uint64_t start = absolute + block * 512, first = start / 4096, last = (start + count * 512 - 1) / 4096;
++  constexpr uint32_t step = kDataMax / 4096;
++  const auto length = [&] (uint64_t lba) { return static_cast<uint32_t> (last - lba + 1 < step ? last - lba + 1 : step); };
++  uint8_t *buffers[2] = { bounce, spare };
++  UfsWindowResult result = { kIOReturnSuccess, 0 };
++  bool begun = false;
++  unsigned k = 0;
++  for (uint64_t lba = first; lba <= last; lba += step, k ^= 1) {
++    const uint32_t blocks = length (lba);
++    const uint64_t next = lba + step;
++    const bool ahead = next <= last && ops.begin (k ^ 1, next, length (next), buffers[k ^ 1]);
++    uint8_t *data = buffers[k];
++    result.status = begun ? ops.finish (k, lba, blocks, data, true) : ops.read (lba, blocks, data);
++    for (uint32_t index = 0; result.status == kIOReturnSuccess && index < blocks; ++index) {
++      const uint64_t windowBlock = lba + index - absolute / 4096, offset = windowBlock * 4096;
++      if (offset >= bytes) { result.status = kIOReturnBadArgument; break; }
++      const uint64_t size = bytes - offset < 4096 ? bytes - offset : 4096;
++      result.status = ops.verify (windowBlock, data + index * 4096, static_cast<size_t> (size));
++    }
++    if (result.status == kIOReturnSuccess) {
++      const uint64_t skip = lba == first ? start % 4096 : 0;
++      uint64_t usable = uint64_t (blocks) * 4096 - skip;
++      if (usable > count * 512 - result.done) usable = count * 512 - result.done;
++      const uint64_t copied = ops.copy (result.done, data + skip, usable);
++      if (copied <= usable) result.done += copied;
++      if (copied != usable) result.status = kIOReturnIOError;
++    }
++    if (result.status != kIOReturnSuccess) {
++      // The device still writes to the other buffer: take that read back before the caller reuses it.
++      if (ahead) (void) ops.finish (k ^ 1, next, length (next), buffers[k ^ 1], false);
++      break;
++    }
++    begun = ahead;
++  }
++  return result;
++}
+diff --git a/tests/RootCommands.cpp b/tests/RootCommands.cpp
+index b72c62fd943b4babd394c97f79f7986a48df1e27..82efffb98d36356d16d895a436f1e3656b4ce63d 100644
+--- a/tests/RootCommands.cpp
++++ b/tests/RootCommands.cpp
+@@ -226,6 +226,35 @@ static void testPrdt()
+   assert(logTransfers[1].lba==356 && logTransfers[1].blocks==1 && !logTransfers[1].write);
+   assert(p[0]==0x81 && p[kXferMax-1]==0x81 && p[kXferMax]==0x82 && p[kXferMax+4095]==0x82);
+ 
++  // A read issued ahead: its own slot until it is finished, at most a quarter of the slots, never a blocking take.
++  {
++    std::array<UfsReadAhead,kRegionSlots> ahead{};
++    logTransfers.clear();
++    unsigned held=0;
++    while (hostReadAheadBegin(&ahead[held],0,500+held,1,p+4096*held)) ++held;
++    assert(held==kRegionSlots/4 && logTransfers.size()==held && gReadAheadHeld==held);
++    assert(__builtin_popcount(ufs_test_free_slots())==__builtin_popcount(freeBefore)-int(held));
++    assert(ufs_test_read(0,900,1,p+4096*20)==0);     // the pool still serves others
++    for (unsigned i=held;i--;) assert(hostReadAheadFinish(&ahead[i],0,500+i,1,p+4096*i,i&1)==0 && p[4096*i]==0x81+i);
++    assert(ufs_test_free_slots()==freeBefore && !gReadAheadHeld && !gSlotsBusy && !gOutstanding);
++    // Unreachable or unaligned memory and a mapping lost before the doorbell start nothing and leak nothing.
++    const unsigned before=writes;
++    assert(!hostReadAheadBegin(&ahead[0],0,500,1,p+1));
++    for (unsigned lost : {1U,2U}) { translations=0; failAt=lost; assert(!hostReadAheadBegin(&ahead[0],0,500,1,p)); }
++    failAt=0;
++    assert(writes==before && ufs_test_free_slots()==freeBefore && !gReadAheadHeld && !gHost.poisoned);
++    // BUSY is read again only when the data is wanted.
++    fault=Fault::Busy;
++    for (bool wanted : {true,false}) {
++      busyLeft=1; logTransfers.clear();
++      assert(hostReadAheadBegin(&ahead[0],0,500,1,p));
++      const IOReturn status=hostReadAheadFinish(&ahead[0],0,500,1,p,wanted);
++      assert(wanted ? status==0 && logTransfers.size()==2 : status==kIOReturnNotReady && logTransfers.size()==1);
++      assert(ufs_test_free_slots()==freeBefore && !gReadAheadHeld);
++    }
++    fault=Fault::None; busyLeft=0;
++  }
++
+   assert(ufs_test_store_open(8192,256));
+   logTransfers.clear();
+   assert(hostWrite4k(0,8193,256,p,true)==kIOReturnBadArgument && logTransfers.empty());
+diff --git a/tests/RootWindowRead.cpp b/tests/RootWindowRead.cpp
+index 22a67ac4816d7d821fbe50ed49e59961e4ac7011..51b4b358608af599f9d158301ad1c08a044fed5a 100644
+--- a/tests/RootWindowRead.cpp
++++ b/tests/RootWindowRead.cpp
+@@ -55,6 +55,62 @@ struct Ops {
+     assert(offset+n<=output.size()); memcpy(output.data()+offset,data,n); return n;
+   }
+ };
++// The overlapped reader. A started read fills its buffer only when it is finished, so data used too early is seen, and the
++// destructor proves that every started read was finished.
++struct AheadOps : Ops {
++  std::vector<uint8_t> spare=std::vector<uint8_t>(kDataMax);
++  struct { bool live; uint64_t lba; uint32_t blocks; void *out; } started[2]={};
++  unsigned begins=0, finishes=0, discarded=0, refuseBegin=0, badFinish=0;
++  using Ops::Ops;
++  ~AheadOps() { assert(begins==finishes && !started[0].live && !started[1].live); }
++  bool begin(unsigned k,uint64_t lba,uint32_t blocks,void *out) {
++    assert(k<2 && !started[k].live && blocks && blocks<=32 && lba*4096+uint64_t(blocks)*4096<=disk.size());
++    if(refuseBegin && begins+1==refuseBegin) { refuseBegin=0; return false; }
++    ++begins; memset(out,0xee,blocks*4096ULL); started[k]={true,lba,blocks,out}; return true;
++  }
++  IOReturn finish(unsigned k,uint64_t lba,uint32_t blocks,void *out,bool wanted) {
++    assert(started[k].live && started[k].lba==lba && started[k].blocks==blocks && started[k].out==out);
++    started[k].live=false; ++finishes; discarded+=!wanted;
++    if(finishes==badFinish) return kIOReturnIOError;
++    memcpy(out,disk.data()+lba*4096,blocks*4096ULL); return 0;
++  }
++  IOReturn read(uint64_t lba,uint32_t blocks,void *out) { held=true; auto r=Ops::read(lba,blocks,out); held=false; return r; }
++  IOReturn verify(uint64_t index,const void *data,size_t bytes) { held=true; auto r=Ops::verify(index,data,bytes); held=false; return r; }
++  uint64_t copy(uint64_t offset,const void *data,uint64_t bytes) { held=true; auto r=Ops::copy(offset,data,bytes); held=false; return r; }
++};
++static void aheadTests() {
++  static Shared s;
++  // Every start sector in a block and lengths around the piece boundaries, against the plain reader.
++  for(unsigned offset=0;offset<8;++offset) for(unsigned count : {1U,8U,255U,256U,257U,512U,513U,552U}) {
++    AheadOps o(s); auto r=ufsReadWindowAhead(o,0,o.disk.size(),offset,count,s.bounce,o.spare.data());
++    const unsigned pieces=(offset*512+count*512+131071)/131072;
++    assert(r.status==0 && r.done==count*512 && o.reads==1 && o.begins==pieces-1 && !o.discarded);
++    assert(!memcmp(o.output.data(),o.disk.data()+offset*512,r.done) && (r.done==o.output.size() || o.output[r.done]==0xa5));
++  }
++  // A window that ends inside a block.
++  { AheadOps o(s); const uint64_t bytes=33*4096+512;
++    auto r=ufsReadWindowAhead(o,0,bytes,0,bytes/512,s.bounce,o.spare.data());
++    assert(r.status==0 && r.done==bytes && o.checks==34 && !memcmp(o.output.data(),o.disk.data(),bytes) && o.output[bytes]==0xa5); }
++  // A failed check, read, copy or refused start: nothing unverified is copied and the read in flight is taken back.
++  { AheadOps o(s); o.badVerify=1; auto r=ufsReadWindowAhead(o,0,o.disk.size(),0,512,s.bounce,o.spare.data());
++    assert(r.status==3 && !r.done && !o.copies && o.discarded==1 && o.output[0]==0xa5); }
++  { AheadOps o(s); o.badVerify=33; auto r=ufsReadWindowAhead(o,0,o.disk.size(),0,560,s.bounce,o.spare.data());
++    assert(r.status==3 && r.done==131072 && o.copies==1 && o.discarded==1 && o.output[r.done]==0xa5); }
++  { AheadOps o(s); o.badRead=1; auto r=ufsReadWindowAhead(o,0,o.disk.size(),0,512,s.bounce,o.spare.data());
++    assert(r.status==2 && !r.done && !o.checks && o.discarded==1); }
++  { AheadOps o(s); o.badFinish=1; auto r=ufsReadWindowAhead(o,0,o.disk.size(),0,560,s.bounce,o.spare.data());
++    assert(r.status==2 && r.done==131072 && o.checks==32 && o.discarded==1); }
++  { AheadOps o(s); o.shortCopy=17; auto r=ufsReadWindowAhead(o,0,o.disk.size(),0,512,s.bounce,o.spare.data());
++    assert(r.status==2 && r.done==17 && o.discarded==1 && o.output[17]==0xa5); }
++  for(unsigned refused : {1U,2U}) {
++    AheadOps o(s); o.refuseBegin=refused; auto r=ufsReadWindowAhead(o,0,o.disk.size(),0,560,s.bounce,o.spare.data());
++    assert(r.status==0 && r.done==560*512 && o.reads==2 && o.begins==1 && !memcmp(o.output.data(),o.disk.data(),r.done)); }
++  // Bad arguments start nothing.
++  { AheadOps o(s);
++    auto r=ufsReadWindowAhead(o,0,o.disk.size(),o.disk.size()/512,1,s.bounce,o.spare.data()); assert(r.status==1 && !o.begins && !o.reads);
++    r=ufsReadWindowAhead(o,0,o.disk.size(),0,0,s.bounce,o.spare.data()); assert(r.status==1 && !o.reads); }
++  puts("PASS: overlapped window reads: same bytes and checks as the plain reader, order, failures, every started read finished");
++}
+ int main() {
+   Shared s;
+   assert(!ufsWindowGeometry(UINT64_MAX-4095,4096));
+@@ -77,9 +133,10 @@ int main() {
+     assert(r.status==2 && r.done==131072 && !o.held); }
+   { Ops o(s); o.shortCopy=17; auto r=ufsReadWindow(o,0,o.disk.size(),0,8,s.bounce);
+     assert(r.status==2 && r.done==17 && !o.held && o.output[17]==0xa5); }
+-  { Ops o(s); for(auto count:{0ULL,UINT64_MAX}) {
++  { Ops o(s); for(uint64_t count:{uint64_t(0),UINT64_MAX}) {
+       auto r=ufsReadWindow(o,0,o.disk.size(),0,count,s.bounce); assert(r.status==1 && !o.reads); }
+     auto r=ufsReadWindow(o,0,o.disk.size(),o.disk.size()/512,1,s.bounce); assert(r.status==1 && !o.reads); }
++  aheadTests();
+   // First reader pauses inside verification until a second request has tried
+   // to acquire the SAME window lock. Both must retain their own read snapshot.
+   s.attempts=0; s.concurrent=true;
