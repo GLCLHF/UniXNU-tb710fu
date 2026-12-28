@@ -10,7 +10,7 @@ Use `python3 tools/tb710fu_bootargs.py --check` for the current board or add
 On the v15 development kernel, dropping the former selected mode 2 with a
 120000-tick threshold (5 ms). The corrected v15 boot read back both modes as 0.
 
-The board uses 1014 bytes. Adding ALS would require 1028 bytes. The loader
+The board uses 1008 bytes. Adding ALS would require 1022 bytes. The loader
 omits the redundant `fb-gamma=2` only when needed for ALS, after checking the
 board settings. The generated `native_legacy_gamma_mode()` already defaults to
 2. The tablet read back all 1017 bytes and `DefaultColorSpaceIsSRGB=Yes`.
@@ -48,7 +48,7 @@ tb710fu-touch=3 tb710fu-keys=1
 ### Core Kernel, Storage, Memory & Debug
 | Argument | Value | Purpose |
 |---|---|---|
-| `-v serial=3 debug=0x14e` | — | Verbose kernel log and serial output routed through `tb710fu-cdc=1` (`COM5`). |
+| `debug=0x4` | `DB_NMI` | Stops on a panic instead of rebooting when the CDC channel is not live. The CDC log, commands and panic loop do not depend on `serial=` or `debug=`. |
 | `tb710fu-cdc=1` | `1` | Enables the DWC3 USB CDC ACM serial console (`COM5`). Interactive commands: `disp`, `reboot`, `edl`. Always open `COM5` with `DtrEnable=true` and `RtsEnable=true`. |
 | `native-source-storage=1 native-ufs-root=1` | `1` | Enables native Qcom UFS storage and mounts the APFS root container from `tb710fu-root-partition=unixnu`. |
 | `tb710fu-data-partition=<GPT name>` | Unset | Defaults to the root partition. A distinct name selects a separate non-overlapping partition for persistent Data, logs and exports. This selects an existing layout and does not migrate data. |
