@@ -817,8 +817,11 @@ extern "C" void tb710fu_backlight_init(void)
 
 extern "C" volatile uint32_t native_legacy_panel_off = 0u;
 
+extern "C" void tb710fu_gop_sleep_resume(void) __attribute__((weak_import));
+
 extern "C" bool tb710fu_backlight_power(bool on)
 {
+    if (on && tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
     IOLock *lock = ensure_bl_lock();
     if (!lock) return false;
     IOLockLock(lock);
@@ -876,6 +879,7 @@ extern "C" bool tb710fu_backlight_is_off(void)
 
 extern "C" int tb710fu_backlight_set_level(uint32_t level)
 {
+    if (level && tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
     IOLock *lock = ensure_bl_lock();
     if (!lock) return -12;
     IOLockLock(lock);
