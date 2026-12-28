@@ -1,0 +1,102 @@
+{
+ "kernelcache_sha256": "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9",
+ "build": "26C5035r",
+ "collection_slide": "0x1f000000000",
+ "symbols": {
+  "IOAV_TIMING_METACLASS": {
+   "entry": "com.apple.iokit.IOAVFamily",
+   "symbol": "__ZN22IOAVVideoTimingElement10gMetaClassE",
+   "address": "0xfffffe000cc1c3d8"
+  },
+  "IOAV_COLOR_METACLASS": {
+   "entry": "com.apple.iokit.IOAVFamily",
+   "symbol": "__ZN21IOAVVideoColorElement10gMetaClassE",
+   "address": "0xfffffe000cc1c3b0"
+  },
+  "IOAV_TIMING_VTABLE": {
+   "entry": "com.apple.iokit.IOAVFamily",
+   "symbol": "__ZTV22IOAVVideoTimingElement",
+   "address": "0xfffffe00084fd1c0"
+  },
+  "IOAV_COLOR_VTABLE": {
+   "entry": "com.apple.iokit.IOAVFamily",
+   "symbol": "__ZTV21IOAVVideoColorElement",
+   "address": "0xfffffe00084fcec0"
+  },
+  "IOAV_COLOR_WITH_CAPABILITIES": {
+   "entry": "com.apple.iokit.IOAVFamily",
+   "symbol": "__ZN21IOAVVideoColorElement16withCapabilitiesE16IOAVStandardTypej22IOAVVideoPixelEncoding26IOAVVideoColorDynamicRange18IOAVVideoColorEOTF20IOAVVideoColorimetrybPK12OSDictionaryS7_S7_PK5OSSet",
+   "address": "0xfffffe000a7e80c0"
+  },
+  "LEGACY_SWAP_NOTIFY_DISPATCH": {
+   "entry": "com.apple.iokit.IOMobileGraphicsFamily",
+   "symbol": "__ZN25IOMobileFramebufferLegacy26swap_notify_dispatch_gatedEyyy",
+   "address": "0xfffffe000ac2e678"
+  },
+  "LEGACY_SET_REFRESH_PROPERTIES": {
+   "entry": "com.apple.iokit.IOMobileGraphicsFamily",
+   "symbol": "__ZN25IOMobileFramebufferLegacy27setDisplayRefreshPropertiesEv",
+   "address": "0xfffffe000ac329d0"
+  },
+  "LEGACY_SWAP_INFO_DISPATCH": {
+   "entry": "com.apple.iokit.IOMobileGraphicsFamily",
+   "symbol": "__ZN25IOMobileFramebufferLegacy25swap_info_notify_dispatchEPNS_12SwapInfoBlobE",
+   "address": "0xfffffe000ac2e844"
+  },
+  "LEGACY_RELBUF_NOTIFY_DISPATCH": {
+   "entry": "com.apple.iokit.IOMobileGraphicsFamily",
+   "symbol": "__ZN25IOMobileFramebufferLegacy26relbufinfo_notify_dispatchEjyy",
+   "address": "0xfffffe000ac2e780"
+  },
+  "HID_DEVICE_METACLASS": {
+   "entry": "com.apple.iokit.IOHIDFamily",
+   "symbol": "__ZN11IOHIDDevice10gMetaClassE",
+   "address": "0xfffffe000cc24958"
+  },
+  "HID_DEVICE_C2": {
+   "entry": "com.apple.iokit.IOHIDFamily",
+   "symbol": "__ZN11IOHIDDeviceC2EPK11OSMetaClass",
+   "address": "0xfffffe000ab353f0"
+  },
+  "HID_DEVICE_VTABLE": {
+   "entry": "com.apple.iokit.IOHIDFamily",
+   "symbol": "__ZTV11IOHIDDevice",
+   "address": "0xfffffe00085ef6d0"
+  },
+  "WATCHDOG_METACLASS": {
+   "entry": "com.apple.driver.AppleARMWatchdogTimer",
+   "symbol": "__ZN10IOWatchdog10gMetaClassE",
+   "address": "0xfffffe000cb11900"
+  },
+  "WATCHDOG_C2": {
+   "entry": "com.apple.driver.AppleARMWatchdogTimer",
+   "symbol": "__ZN10IOWatchdogC2EPK11OSMetaClass",
+   "address": "0xfffffe0008d0b604"
+  },
+  "WATCHDOG_NEW": {
+   "entry": "com.apple.driver.AppleARMWatchdogTimer",
+   "symbol": "__ZN10IOWatchdognwEm",
+   "address": "0xfffffe0008d0b6ac"
+  },
+  "WATCHDOG_START": {
+   "entry": "com.apple.driver.AppleARMWatchdogTimer",
+   "symbol": "__ZN10IOWatchdog5startEP9IOServiceyy",
+   "address": "0xfffffe0008d0b6d8"
+  },
+  "WATCHDOG_GLOBAL": {
+   "entry": "com.apple.driver.AppleARMWatchdogTimer",
+   "symbol": "__ZN10IOWatchdog12_gIOWatchdogE",
+   "address": "0xfffffe000cb11928"
+  },
+  "XHCI_METACLASS": {
+   "entry": "com.apple.driver.usb.AppleUSBXHCI",
+   "symbol": "__ZN12AppleUSBXHCI10gMetaClassE",
+   "address": "0xfffffe000cc7c3f8"
+  },
+  "XHCI_VTABLE": {
+   "entry": "com.apple.driver.usb.AppleUSBXHCI",
+   "symbol": "__ZTV12AppleUSBXHCI",
+   "address": "0xfffffe0008a0dc60"
+  }
+ }
+}

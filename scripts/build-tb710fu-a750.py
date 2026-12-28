@@ -10,7 +10,7 @@ Compiles into build/tb710fu-a750/libTb710fuA750.a:
      build/tb710fu-a750/ for Gen7 HFI 2.6.1 queue table layout and A750 39-bit
      3-level SMMU / 84 KiB SQE / ACTLR=0x32b).
   2. Official staged AGXAccelerator (scripts/build-adreno740-accelerator.py
-     against scripts/data/ioaccelerator-base-abi-26C5035r.json).
+     against scripts/data/ioaccelerator-base-abi-<build>.json).
   3. TB710FU board bring-up package/Tb710fuA750/ (NGPUADD2 RAM firmware reader,
      QcomRpmh, ShengGmu, and Tb710fuA750Driver.cpp).
 
@@ -25,6 +25,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+
+import os_build
 
 TARGET = 'arm64e-apple-ios27.0'
 ADRENO740_COMMIT = 'fabdf173f4de125f4e5d09c961539658694e95f6'
@@ -206,11 +208,16 @@ def main() -> None:
     archive = out / 'libTb710fuA750.a'
     archive.unlink(missing_ok=True)
 
-    # 1. Build official staged AGXAccelerator against macOS 27.3 26C5035r IOAccelerator ABI.
+    # 1. Build official staged AGXAccelerator against the selected build's IOAccelerator ABI.
     ensure_symlink(tree / 'drivers/Adreno740', adreno, replace=True)
     ensure_symlink(tree / 'drivers/AdrenoMetal', framework / 'drivers/AdrenoMetal')
-    plan_src = framework / 'scripts/data/ioaccelerator-base-abi-26C5035r.json'
-    plan_dst = tree / 'build/gpu-analysis/ioaccelerator-base-abi-26C5035r.json'
+    # tree/scripts holds the framework's data with the device's laid over it.
+    lock = os_build.load_lock(device)
+    build = lock['build']
+    plan_src = tree / f'scripts/data/ioaccelerator-base-abi-{build}.json'
+    if json.loads(plan_src.read_text())['kernelcache_sha256'] != lock['kernelcache_sha256']:
+        raise SystemExit(f'{plan_src.name}: kernelcache_sha256 differs from upstream.lock.json')
+    plan_dst = tree / f'build/gpu-analysis/ioaccelerator-base-abi-{build}.json'
     plan_dst.parent.mkdir(parents=True, exist_ok=True)
     plan_dst.write_bytes(plan_src.read_bytes())
     accel_env = dict(os.environ)
@@ -218,9 +225,15 @@ def main() -> None:
         'UNIXNU_XNU_ARCH': 'arm64e',
         'UNIXNU_IOS_VERSION': '27.0',
         'UNIXNU_XNU_TARGET': 'macosx',
-        'UNIXNU_IPSW_BUILD': '26C5035r',
+        'UNIXNU_IPSW_BUILD': build,
     })
-    subprocess.run([sys.executable, str(tree / 'scripts/build-adreno740-accelerator.py')],
+    # The pinned script knows only 26C5035r as a macOS build (upstream fix: UniXNU/UniXNU@c0256f6).
+    recipe = (tree / 'scripts/build-adreno740-accelerator.py').read_text()
+    if recipe.count("BUILD == '26C5035r'") != 2:
+        raise SystemExit('build-adreno740-accelerator.py macOS build check changed')
+    accel_recipe = tree / 'scripts/build-tb710fu-accelerator.gen.py'
+    accel_recipe.write_text(recipe.replace("BUILD == '26C5035r'", f"BUILD == '{build}'"))
+    subprocess.run([sys.executable, str(accel_recipe)],
                    cwd=tree, env=accel_env, check=True)
     accel_dir = tree / 'build/adreno740-accelerator'
     accel_objs = [

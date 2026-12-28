@@ -4,7 +4,7 @@
 Same pinned-schema2 archive pattern as scripts/build-tb710fu-adsp.py: the portable C layers (board/TLMM/iATU/BAR
 planning, MHI state machine, firmware manifest, QRTR/QMI/HTC/WMI encoders, VFS firmware reader) compile with the XNU C
 or BSD record, the kernel driver/PCIe/network files with the IOKit C++ record, and a changed archive invalidates the XNU
-link target. Tb710fuWifiSlots.h is generated from the verified 26C5035r IONetworkingFamily fixture, exactly as
+link target. Tb710fuWifiSlots.h is generated from the IONetworkingFamily fixture of the selected build, exactly as
 build-tb710fu-macos27-services.py does for Tb710fuEthernetSlots.h.
 """
 import hashlib
@@ -19,6 +19,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+
+import os_build
 
 ROOT = Path(__file__).resolve().parents[1]
 DEVICE = Path(os.environ['UNIXNU_DEVICE']).resolve() if os.environ.get('UNIXNU_DEVICE') else ROOT
@@ -103,10 +105,7 @@ def compile_command(record, source, output, includes, extra):
 
 
 def generate_slots(output):
-    fixture = DEVICE / 'scripts/net-ether-26C5035r.json'
-    if not fixture.is_file():
-        raise SystemExit(f'Missing Ethernet ABI fixture: {fixture}')
-    abi = json.loads(fixture.read_text())
+    abi = os_build.fixture('net-ether', DEVICE)
     slots = abi['slots']
     iface_slots = abi['interface_slots']
     bindings = abi['bindings']

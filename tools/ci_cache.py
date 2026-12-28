@@ -41,6 +41,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+import os_build
 
 # A key prefix carries the schema, so a change to this tool invalidates every entry
 # instead of reinterpreting an old one.
@@ -114,7 +116,7 @@ def human(size):
 
 
 def lock_inputs(root):
-    return read_json(Path(root) / 'upstream.lock.json')
+    return os_build.load_lock(root)
 
 
 def board_inputs(root):
@@ -177,7 +179,9 @@ def input_manifest(root, kind):
         if not path.is_file():
             raise SystemExit(f'cache identity input missing: {relative}')
         entries.append((relative, sha256_file(path)))
-        for tree in XNU_TREES:
+        # A device-owned OS profile carries its own patch series.
+        profile = Path('profiles/os') / os_build.selected(root)
+        for tree in (*XNU_TREES, *([profile] if (root / profile).is_dir() else [])):
             base = root / tree
             if not base.is_dir():
                 raise SystemExit(f'cache identity input missing: {tree}')
@@ -618,8 +622,8 @@ def selftest(root=None):
         return path
 
     put('upstream.lock.json', json.dumps({'unixnu': {'commit': '0c1bac3d' + '0' * 32},
-                                         'os_profile': profile, 'xnu_commit': 'ac9718fb' + '0' * 32,
-                                         'kernelcache_sha256': 'd1' * 32}, indent=2))
+                                         'xnu_commit': 'ac9718fb' + '0' * 32,
+                                         'builds': {profile: {'kernelcache_sha256': 'd1' * 32}}}, indent=2))
     put('board.toml', f'schema_version = 2\n[board]\nos_profile = "{profile}"\n'
                       f'[kernel]\ndefconfig = "tb710fu_macos_defconfig"\n')
     put('feeds.toml', '[[source]]\nname = "xnu"\nkind = "refer"\n')

@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 
+import os_build
+
 ROOT = Path(__file__).resolve().parents[1]
 DEVICE = Path(os.environ['UNIXNU_DEVICE']).resolve() if os.environ.get('UNIXNU_DEVICE') else ROOT
 PACKAGE = DEVICE / 'package/Tb710fuOtg'
@@ -108,7 +110,8 @@ def main():
     archive = OUT / 'libTb710fuOtg.a'
     archive.unlink(missing_ok=True)
     objects = []
-    includes = [PACKAGE, tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern']
+    os_build.write_kernel_abi(OUT, device)
+    includes = [PACKAGE, OUT, tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern']
 
     for source in CPP_SOURCES:
         output = OUT / (source.stem + '.o')

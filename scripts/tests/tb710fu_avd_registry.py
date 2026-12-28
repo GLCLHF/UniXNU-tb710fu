@@ -131,6 +131,7 @@ def iris_provider():
 def main():
     signal.alarm(30)
     build = read('/usr/bin/sw_vers', '-buildVersion').decode().strip()
+    # Add a build only after its parser ABI was compared (AvdWire.h, AvdCreate.h).
     if build != '26C5035r':
         raise SystemExit(f'unverified VideoToolbox build {build}')
     plugin = Path('/System/Library/Video/Plug-Ins/AppleVideoDecoder.bundle/Contents/Info.plist')

@@ -28,6 +28,8 @@ import subprocess
 import sys
 import tempfile
 
+import os_build
+
 ROOT = Path(__file__).resolve().parents[1]
 DEVICE = Path(os.environ['UNIXNU_DEVICE']).resolve() if os.environ.get('UNIXNU_DEVICE') else ROOT
 PACKAGE = DEVICE / 'package/Tb710fuInput'
@@ -66,7 +68,8 @@ HEADERS = [PACKAGE / name for name in (
 
 # The table is generated from this image; check-tb710fu-input-host.py re-proves it.
 KERNEL_IMAGE = DEVICE / '.local/prelink-kernel.macho'
-HID_VTABLE = 0xfffffff0085ef6d0
+_ABI = os_build.fixture('kernel-abi', DEVICE)
+HID_VTABLE = int(_ABI['symbols']['HID_DEVICE_VTABLE']['address'], 16) + int(_ABI['collection_slide'], 16)
 HID_SLOTS_HEADER = PACKAGE / 'Tb710fuInputHidSlots.h'
 
 # Mangled names of the slots the probe relies on and their expected slot index.
@@ -333,7 +336,7 @@ def emit_slots_header(image=KERNEL_IMAGE, output=HID_SLOTS_HEADER, slots=334):
         ' * changes; scripts/check-tb710fu-input-host.py re-proves the table against',
         ' * .local/prelink-kernel.macho and fails if a single diversity moved.',
         ' *',
-        ' * What this is: the IOHIDDevice vtable of the macOS 27.3 (26C5035r) kernel',
+        f' * What this is: the IOHIDDevice vtable of the macOS {_ABI["build"]} kernel',
         ' * this board prelinks, read out of the prelinked fileset itself.',
         f' *   source image   : prelink-kernel.macho, sha256 {digest}',
         f' *   vtable symbol  : __ZTV11IOHIDDevice at 0x{HID_VTABLE:x}',
@@ -415,7 +418,8 @@ def main():
     archive.unlink(missing_ok=True)
     objects, commands = [], {}
     xnu = tree / '.cache/xnu-work'
-    includes = [PACKAGE, tree / 'refer/Tb710fuArmCpu', xnu / 'osfmk', xnu / 'libkern', xnu / 'bsd']
+    os_build.write_kernel_abi(OUT, device)
+    includes = [PACKAGE, OUT, tree / 'refer/Tb710fuArmCpu', xnu / 'osfmk', xnu / 'libkern', xnu / 'bsd']
 
     for source in C_SOURCES + BSD_SOURCES:
         output = OUT / (source.stem + '.o')

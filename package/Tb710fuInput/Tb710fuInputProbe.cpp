@@ -79,6 +79,7 @@ extern "C" {
 #include "Tb710fuInputConfig.h"
 #include "Tb710fuInputHardware.h"
 #include "Tb710fuInputHidSlots.h"
+#include "Tb710fuKernelAbi.h"
 #include "Tb710fuKeys.h"
 #include "Tb710fuMem.h"
 #include "Tb710fuNvt.h"
@@ -976,8 +977,8 @@ OSNumber *hid_new_product_id_number(const void *self)
  * IOEthernetController applies here: register a runtime OSMetaClass derived
  * from the *live* IOHIDDevice metaclass, then run the family's real C2 with
  * that metaclass so the object's vptr is the family's own table. */
-constexpr uintptr_t kIohidDeviceMetaClassVA = 0xfffffff00cc24958ULL; /* __ZN11IOHIDDevice10gMetaClassE */
-constexpr uintptr_t kIohidDeviceC2VA = 0xfffffff00ab353f0ULL;        /* __ZN11IOHIDDeviceC2EPK11OSMetaClass */
+constexpr uintptr_t kIohidDeviceMetaClassVA = TB710FU_KC_SLIDE + TB710FU_KC_HID_DEVICE_METACLASS; /* __ZN11IOHIDDevice10gMetaClassE */
+constexpr uintptr_t kIohidDeviceC2VA = TB710FU_KC_SLIDE + TB710FU_KC_HID_DEVICE_C2; /* __ZN11IOHIDDeviceC2EPK11OSMetaClass */
 constexpr unsigned kIohidDeviceInstanceBytes = TB710FU_HID_INSTANCE_BYTES; /* 0xd0 */
 
 /* The probe's storage is exactly the family instance: IOHIDDevice's

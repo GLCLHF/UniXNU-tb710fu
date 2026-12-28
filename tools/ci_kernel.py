@@ -12,7 +12,10 @@ import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCK = json.loads((ROOT / 'upstream.lock.json').read_text())
+sys.path.insert(0, str(ROOT / 'scripts'))
+import os_build
+
+LOCK = os_build.load_lock(ROOT)
 PROFILE = LOCK['os_profile']
 
 
@@ -185,6 +188,7 @@ def main():
     actual = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
     if actual != LOCK['unixnu']['commit']:
         raise SystemExit('Official source revision differs from upstream.lock.json')
+    os_build.install_profile(source, ROOT)
     command(driver + ['defconfig', 'tb710fu_macos_defconfig'] + common, source, output / 'defconfig.log')
     # Context is a documented public configuration entry point used by upstream CI.
     sys.path.insert(0, str(source / 'scripts'))

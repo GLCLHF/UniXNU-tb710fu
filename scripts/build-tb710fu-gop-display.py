@@ -29,7 +29,9 @@ import struct
 import subprocess
 import tempfile
 
-FIXTURE = 'legacy-display-26C5035r.json'
+import os_build
+
+FIXTURE = 'legacy-display'
 DISPLAY_SOURCE = 'NativeLegacyDisplay.cpp'
 
 # Four macOS-gated family slots (setNotifyTagMaskGated 318, supportedFrameInfo 320,
@@ -2714,7 +2716,7 @@ def main():
     if not catalog.is_symlink():
         raise SystemExit('Expected the fixed framework catalog link in the resolved tree')
     framework = catalog.resolve().parent
-    lock = json.loads((device / 'upstream.lock.json').read_text())
+    lock = os_build.load_lock(device)
     if revision(framework) != lock['unixnu']['commit']:
         raise SystemExit('Framework revision differs from upstream.lock.json')
 
@@ -2735,10 +2737,8 @@ def main():
     target = helper('tb710fu_gop_target', framework / 'scripts/kernel_target.py')
     abi_check = helper('tb710fu_gop_abi', device / 'scripts/check-gop-display-abi.py')
 
-    fixture_path = device / 'scripts' / FIXTURE
-    abi = json.loads(fixture_path.read_text())
-    if abi['kernelcache_sha256'] != lock['kernelcache_sha256']:
-        raise SystemExit('Fixture is not the pinned 26C5035r kernelcache')
+    fixture_path = os_build.fixture_path(FIXTURE, device)
+    abi = os_build.fixture(FIXTURE, device)
     report = abi_check.check_fixture(abi)
 
     output = tree / 'build/tb710fu-gop-display'
@@ -2747,6 +2747,7 @@ def main():
     archive.unlink(missing_ok=True)
 
     generate_abi_header(output / 'OriginalLegacyFramebufferABI.h', abi)
+    os_build.write_kernel_abi(output, device)
     gen_display = output / DISPLAY_SOURCE
     gen_display.write_text(transform_display(gop_dir / DISPLAY_SOURCE))
 

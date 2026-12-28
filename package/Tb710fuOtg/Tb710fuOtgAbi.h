@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Auto-generated from abi-26C5035r-mac17j.json (verified 0/427 mismatches against kernel-fa9bbc2a.macho).
+// 26C91 has the same slots, diversities and instance size; scripts/check-kernel-abi.py compares the table.
 #pragma once
 #include <stdint.h>
+#include "Tb710fuKernelAbi.h"
 
 namespace tb710fu_otg_abi {
 constexpr uint32_t kXhciInstanceSize = 0xf88u;
 constexpr uint32_t kXhciSlotCount = 427u;
-constexpr int64_t kXhciVtableDelta = -0x426e788LL; // (__ZTV12AppleUSBXHCI + 16) - __ZN12AppleUSBXHCI10gMetaClassE
+constexpr int64_t kXhciVtableDelta = TB710FU_KC_XHCI_VTABLE_DELTA; // (__ZTV12AppleUSBXHCI + 16) - __ZN12AppleUSBXHCI10gMetaClassE
 constexpr uint16_t kXhciVtablePtrDiv = 0xcda1u;
 constexpr uint32_t kSlotReleaseInt = 2u;
 constexpr uint32_t kSlotGetMetaClass = 7u;

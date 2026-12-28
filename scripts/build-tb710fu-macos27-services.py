@@ -16,6 +16,8 @@ import struct
 import subprocess
 import tempfile
 
+import os_build
+
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -317,11 +319,9 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
     gen_aes = output / 'NativeAES.cpp'
     gen_aes.write_text(aes_text)
 
-    # Generate Tb710fuEthernetSlots.h from the verified 26C5035r IONetworkingFamily ABI fixture.
-    eth_fixture = device / 'scripts/net-ether-26C5035r.json'
-    if not eth_fixture.is_file():
-        raise SystemExit(f'Missing Ethernet ABI fixture: {eth_fixture}')
-    eth_abi = json.loads(eth_fixture.read_text())
+    # Generate Tb710fuEthernetSlots.h from the selected build's IONetworkingFamily ABI fixture.
+    eth_abi = os_build.fixture('net-ether', device)
+    os_build.write_kernel_abi(output, device)
     eth_slots = eth_abi['slots']
     eth_bindings = eth_abi['bindings']
     eth_divs = ', '.join(f'{int(d, 16):#06x}' for _, d in eth_slots)

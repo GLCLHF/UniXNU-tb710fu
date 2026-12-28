@@ -22,27 +22,32 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCK = json.loads((ROOT / "upstream.lock.json").read_text())
-PROFILE = "macos-27.3-26C5035r"
+sys.path.insert(0, str(ROOT / "scripts"))
+import os_build
+
+LOCK = os_build.load_lock(ROOT)
+PROFILE = LOCK["os_profile"]
 
 # The Data volume fills the unixnu partition behind the root image. These are the
 # geometry facts the packager and the driver both use:
 #   sgdisk --print /dev/block/sda on the device  -> 4096-byte sectors,
 #   unixnu = LBA 23455144..61390842 (144.71 GiB)
-#   root image 17,603,493,888 B (16.39 GiB) as measured in the SHNGROOT report
+#   root image size as measured in the SHNGROOT report (upstream.lock.json root_image_bytes)
 #   sheng-log-reserve default 1024 MiB, plus the driver's 4 MiB image guard
 # The seed's logical size is what matters here: the packed seed is only its
 # metadata, so a 127 GiB volume still packs into a few MiB.
 PARTITION_FIRST_LBA = 23455144
 PARTITION_LAST_LBA = 61390842
 PARTITION_SECTOR = 4096
-ROOT_IMAGE_BYTES = 17603493888
+ROOT_IMAGE_BYTES = LOCK["root_image_bytes"]
 LOG_RESERVE_MIB = 1024
 IMAGE_GUARD_MIB = 4
 
 
 def default_data_gib():
     """Largest whole-GiB Data volume the unixnu partition can hold."""
+    if ROOT_IMAGE_BYTES == os_build.PENDING:
+        raise SystemExit(f"{PROFILE}: root_image_bytes is {os_build.PENDING}; pass --data-gib")
     total = (PARTITION_LAST_LBA - PARTITION_FIRST_LBA + 1) * PARTITION_SECTOR
     spare = total - ROOT_IMAGE_BYTES - (LOG_RESERVE_MIB + IMAGE_GUARD_MIB) * 1024 ** 2
     return int(spare // 1024 ** 3)
@@ -122,6 +127,8 @@ def main():
     actual = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
     if actual != LOCK["unixnu"]["commit"]:
         raise SystemExit("Official source revision differs from upstream.lock.json")
+    # This job produces the image digests, so it may run before they are pinned.
+    os_build.install_profile(source, ROOT, allow_pending=True)
 
     seed_value = args.unique_chip_id or os.environ.get("UNIXNU_UNIQUE_CHIP_ID")
     if not seed_value:

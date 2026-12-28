@@ -6,10 +6,14 @@ from pathlib import Path
 import shlex
 import struct
 import subprocess
+import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCK = json.loads((ROOT / 'upstream.lock.json').read_text())
+sys.path.insert(0, str(ROOT / 'scripts'))
+import os_build
+
+LOCK = os_build.load_lock(ROOT)
 
 
 def require(value, message):

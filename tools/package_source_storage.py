@@ -31,7 +31,10 @@ from verify_kernel import verify_image
 from verify_storage_integration import force_load_count, hook_symbol, load_audit
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCK = json.loads((ROOT / 'upstream.lock.json').read_text())
+sys.path.insert(0, str(ROOT / 'scripts'))
+import os_build
+
+LOCK = os_build.load_lock(ROOT)
 BASELINE = '15846226236b56bd3abb104ae57f45e23307f3ea52321fd03ed153fd2e4e0718'
 BASE_VBMETA = 'e4cffaf3414a2c22d6c129ed62ac382424f67da8a0dd62aa9ae0ccb73fec63de'
 ROOTED_BASELINE = 'a07f25494968562b8d34a26bf3591b267956959a17850dff68d38e9f440790f2'
@@ -45,7 +48,7 @@ ROOT_ADT = '61a7ef52d4375de26a4355b9531a29053c2b19f392dab4dd0d4d98f43ca443e7'
 GIC_DEVICE_FDT = 'bba7ae3636a43ac4c3506327212ed8378a9f043b092c45883d592124c4bc557e'
 GIC_SOURCE_NODE = 'interrupt-controller@17100000'
 GIC_RANGES = [(0x17100000, 0x10000), (0x17180000, 0x200000)]
-POLICIES = '49da45a7bbc6360f50bb3efabae7dc0842513b701bbb1d297cd3bd333923cb68'
+POLICIES = LOCK['root_policies_sha256']
 OWNER_KEY = 'c2d8d462d0a790056bef2dddc30ae60ce210dbf0ee1cd4350a21e864db3a7d7e'
 LOADER_BOOT = 'a3236accbde1c3b12f09c8cee8c561bed12542f95fbff50526b3e4e7bd817a83'
 LOADER_ZIP = 'a76530c6d0a27fb9b428f7902817e551fa5927cfe935c0c80a821dc4ae49abfa'
@@ -176,8 +179,14 @@ def fixed_file(repository, revision, name):
 
 def pinned_tools(framework):
     records = {}
-    for name in ('scripts/unixnu/devicetree.py', 'scripts/unixnu/util.py',
-                 f'profiles/os/{LOCK["os_profile"]}/profile.toml'):
+    profile_name = f'profiles/os/{LOCK["os_profile"]}/profile.toml'
+    names = ['scripts/unixnu/devicetree.py', 'scripts/unixnu/util.py']
+    if (ROOT / profile_name).is_file():  # device-owned profile, not part of the framework commit
+        os_build.install_profile(framework, ROOT)
+        records[profile_name] = sha((ROOT / profile_name).read_bytes())
+    else:
+        names.append(profile_name)
+    for name in names:
         records[name] = fixed_file(framework, LOCK['unixnu']['commit'], name)
     loader = framework / 'drivers/DarwinBoot'
     for name in ('DarwinBootPkg/Driver/DarwinBoot.c', 'Test/test-kernel-parser.py'):

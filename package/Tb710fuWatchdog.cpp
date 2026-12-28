@@ -89,18 +89,19 @@
 #include <ptrauth.h>
 #include <stdint.h>
 #include <string.h>
+#include "Tb710fuKernelAbi.h"
 
 extern "C" kmod_info_t g_kernel_kmod_info;
 
 namespace {
 
-/* Kernel virtual addresses as they appear in .work/kernel-44502932009-nm.txt.
+/* Kernel virtual addresses at the native link base, from scripts/kernel-abi-<build>.json.
  * The running kernel is slid; resolve_slide() recovers the delta. */
-constexpr uintptr_t kIOWatchdogMetaClassVA = 0xfffffff00cb11900ULL; /* __ZN10IOWatchdog10gMetaClassE */
-constexpr uintptr_t kIOWatchdogC2VA        = 0xfffffff008d0b604ULL; /* __ZN10IOWatchdogC2EPK11OSMetaClass */
-constexpr uintptr_t kIOWatchdogNewVA       = 0xfffffff008d0b6acULL; /* __ZN10IOWatchdognwEm */
-constexpr uintptr_t kIOWatchdogStartVA     = 0xfffffff008d0b6d8ULL; /* __ZN10IOWatchdog5startEP9IOServiceyy */
-constexpr uintptr_t kIOWatchdogGlobalVA    = 0xfffffff00cb11928ULL; /* __ZN10IOWatchdog12_gIOWatchdogE */
+constexpr uintptr_t kIOWatchdogMetaClassVA = TB710FU_KC_SLIDE + TB710FU_KC_WATCHDOG_METACLASS; /* __ZN10IOWatchdog10gMetaClassE */
+constexpr uintptr_t kIOWatchdogC2VA        = TB710FU_KC_SLIDE + TB710FU_KC_WATCHDOG_C2; /* __ZN10IOWatchdogC2EPK11OSMetaClass */
+constexpr uintptr_t kIOWatchdogNewVA       = TB710FU_KC_SLIDE + TB710FU_KC_WATCHDOG_NEW; /* __ZN10IOWatchdognwEm */
+constexpr uintptr_t kIOWatchdogStartVA     = TB710FU_KC_SLIDE + TB710FU_KC_WATCHDOG_START; /* __ZN10IOWatchdog5startEP9IOServiceyy */
+constexpr uintptr_t kIOWatchdogGlobalVA    = TB710FU_KC_SLIDE + TB710FU_KC_WATCHDOG_GLOBAL; /* __ZN10IOWatchdog12_gIOWatchdogE */
 
 typedef void (*CtorFn)(void *, const OSMetaClass *);
 typedef void *(*NewFn)(size_t);

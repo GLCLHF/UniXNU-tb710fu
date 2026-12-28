@@ -21,9 +21,11 @@ import tempfile
 import tomllib
 import uuid
 
+import os_build
+
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCK = json.loads((ROOT / 'upstream.lock.json').read_text())
+LOCK = os_build.load_lock(ROOT)
 STORAGE_PIN = '7edb88fbae296fb7c8ce2f64e115e116e566d51c'
 BRIDGE_REFERENCE = '1108068537d5396edb2c63b2f8c6f5b97b0a4bbc'
 

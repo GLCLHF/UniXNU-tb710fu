@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 
-from ci_kernel import ROOT, LOCK, PROFILE, command, status_snapshot
+from ci_kernel import ROOT, LOCK, PROFILE, command, os_build, status_snapshot
 from uefi_fv import inspect
 
 BOARD = ROOT / 'firmware/overlay/Platforms/Lenovo/tb710fuPkg'
@@ -138,6 +138,8 @@ def main():
     os.environ['TB710FU_RAM_GIB'] = str(args.ram_gib)
     os.environ['UNIXNU_ENABLE_UFS'] = str(int(args.ufs))
     os.environ['UNIXNU_ENABLE_LZMA'] = str(int(args.lzma))
+    # The loader does not contain values of the system images.
+    os_build.install_profile(source, ROOT, allow_pending=True)
     driver = [sys.executable, str(source / 'unixnu')]
     common = ['-D', str(ROOT), '--os', PROFILE]
     command(driver + ['defconfig', 'tb710fu_macos_defconfig'] + common, source, output / 'defconfig.log')

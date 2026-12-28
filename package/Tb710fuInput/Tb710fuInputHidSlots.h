@@ -5,7 +5,8 @@
  * .local/prelink-kernel.macho and fails if a single diversity moved.
  *
  * What this is: the IOHIDDevice vtable of the macOS 27.3 (26C5035r) kernel
- * this board prelinks, read out of the prelinked fileset itself.
+ * this board prelinks, read out of the prelinked fileset itself. 26C91 has the
+ * same table at another address; scripts/check-kernel-abi.py compares it.
  *   source image   : prelink-kernel.macho, sha256 63239c4e1ba02cfb87bde6094f334c363d7727151d548b344304572f2a06a227
  *   vtable symbol  : __ZTV11IOHIDDevice at 0xfffffff0085ef6d0
  *   address point  : 0xfffffff0085ef6e0 (slot 0)

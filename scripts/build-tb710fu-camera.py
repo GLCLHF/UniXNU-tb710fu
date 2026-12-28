@@ -4,7 +4,7 @@
 Zero __PRELINK_TEXT (__TEXT) growth: relocates __TEXT,__const / __cstring / __literal*
 sections inside every compiled Mach-O object into __DATA_CONST (490 KiB free in 26C5035r).
 Verifies every single PAC-signed vtable slot of Tb710fuVirtualUvcController (385 slots)
-and Tb710fuVirtualUvcPort (343 slots) against scripts/usb-uvc-26C5035r.json.
+and Tb710fuVirtualUvcPort (343 slots) against scripts/usb-uvc-<build>.json.
 """
 import hashlib
 import importlib.util
@@ -15,6 +15,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+
+import os_build
 
 ROOT = Path(__file__).resolve().parents[1]
 DEVICE = Path(os.environ['UNIXNU_DEVICE']).resolve() if os.environ.get('UNIXNU_DEVICE') else ROOT
@@ -331,9 +333,7 @@ def main():
     revision = subprocess.check_output(['git', '-C', str(framework), 'rev-parse', 'HEAD'], text=True).strip()
     require(revision == lock['unixnu']['commit'], 'Framework revision differs from upstream.lock.json')
 
-    fixture = json.loads((device / 'scripts/usb-uvc-26C5035r.json').read_text())
-    require(fixture['kernelcache_sha256'] == lock['kernelcache_sha256'],
-            'usb-uvc-26C5035r.json kernelcache_sha256 differs from upstream.lock.json')
+    fixture = os_build.fixture('usb-uvc', device)
     slide = int(fixture['collection_slide'], 16)
 
     for rec in (RECORD_CPP, RECORD_BSD):
@@ -350,7 +350,7 @@ def main():
 
     # 1. Emit verified IOUSBHostFamily ABI header
     header = (
-        '// Generated from scripts/usb-uvc-26C5035r.json; opaque IOUSBHostFamily ABI only.\n'
+        f'// Generated from {os_build.fixture_path("usb-uvc", device).name}; opaque IOUSBHostFamily ABI only.\n'
         '#pragma once\n'
         '#include <IOKit/IOService.h>\n'
         '#include <IOKit/IOMemoryDescriptor.h>\n'

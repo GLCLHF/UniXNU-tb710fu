@@ -19,7 +19,11 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILE = "macos-27.3-26C5035r"
+sys.path.insert(0, str(ROOT / "scripts"))
+import os_build
+
+PROFILE = os_build.selected(ROOT)
+BUILD = os_build.build_of(PROFILE)
 MIB = 1 << 20
 CHUNK = 8 << 20
 
@@ -453,7 +457,7 @@ def main():
         parser.error("--output can only be used with --rebuild-only")
     source = args.source.resolve()
     resolved = Path(args.tree).resolve() if args.tree else Path((ROOT / ".work/resolved-work.txt").read_text().strip()) / "tree"
-    profile_path = source / "profiles/os" / PROFILE / "profile.toml"
+    profile_path = os_build.install_profile(source, ROOT) / "profile.toml"
     report_name = "userdata-root.json"
     image_name = "userdata-root.img"
     output = ROOT / ".work" / f"root-policy-run-{args.run_id}"
@@ -480,7 +484,7 @@ def main():
         tables = {name: resolved / "build" / f"verified-root-{name}" / "hashes.bin"
                   for name in ("OS", "SystemOS", "App")}
         anchors = set()
-        policy_root = ROOT / "scripts/policies" / "26C5035r"
+        policy_root = ROOT / "scripts/policies" / BUILD
         for name, table in tables.items():
             build = resolved / "build" / f"verified-root-{name}"
             metadata_path = build / "verification.json"
@@ -536,7 +540,7 @@ def main():
         else:
             image = args.output.resolve() if args.output else output / "userdata-root-vroot-final.img"
             build_userdata(report, windows, tables, image)
-        print(f"Verified policies: {ROOT / 'scripts/policies' / '26C5035r'}")
+        print(f"Verified policies: {ROOT / 'scripts/policies' / BUILD}")
         print(f"Final userdata image: {image}")
         return
     if output.exists():
@@ -564,7 +568,7 @@ def main():
     host, library = compile_host_verifier(source, resolved)
     private_key = host / "keys/owner.pem"
     public_key = host / "keys/owner-public.pem"
-    policy_dir = ROOT / "scripts/policies" / "26C5035r"
+    policy_dir = ROOT / "scripts/policies" / BUILD
     tables = generate_policies(source, resolved, windows, policy_dir, library)
     image = output / "userdata-root-vroot.img"
     build_userdata(report, windows, tables, image)

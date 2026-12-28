@@ -303,7 +303,8 @@ class PackagingBoundaries(unittest.TestCase):
 
     def test_real_bundle_and_table_boundary_failures(self):
         data = real_bundle()
-        self.assertEqual(pack.sha(data), pack.POLICIES)
+        reviewed = pack.LOCK['builds']['macos-27.3-26C5035r']['root_policies_sha256']
+        self.assertEqual(pack.sha(data), reviewed)
         self.assertEqual([len(part) for part in pack.parse_bundle(data)], [544, 544, 544])
         for offset, value in ((16, 2), (24, 1711), (32, 79), (48, 80), (64, 1169)):
             bad = bytearray(data)

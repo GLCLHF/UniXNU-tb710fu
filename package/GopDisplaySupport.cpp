@@ -39,6 +39,7 @@ extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 #include <pexpert/pexpert.h>
 #include <ptrauth.h>
 #include "GopDisplayTraits.h"
+#include "Tb710fuKernelAbi.h"
 #include "Tb710fuInput/Tb710fuInput.h"
 extern "C" {
 #include "Tb710fuInput/Tb710fuBacklightCore.h"
@@ -282,11 +283,11 @@ uintptr_t surfaceField(OSObject *surface, unsigned offset, unsigned width)
  * The slide comes from the two IOAV metaclasses (their fixture addresses are in
  * __DATA, which XnuPrelink does not move): live - fixture must agree for both
  * classes and be page aligned. Nothing here is called unless that holds. */
-constexpr uintptr_t kIoavTimingMetaClassFixture = 0xfffffe000cc1c3d8ull;
-constexpr uintptr_t kIoavColorMetaClassFixture = 0xfffffe000cc1c3b0ull;
-constexpr uintptr_t kIoavTimingVtableFixture = 0xfffffe00084fd1c0ull;
-constexpr uintptr_t kIoavColorVtableFixture = 0xfffffe00084fcec0ull;
-constexpr uintptr_t kIoavColorFactoryFixture = 0xfffffe000a7e80c0ull;
+constexpr uintptr_t kIoavTimingMetaClassFixture = TB710FU_KC_IOAV_TIMING_METACLASS;
+constexpr uintptr_t kIoavColorMetaClassFixture = TB710FU_KC_IOAV_COLOR_METACLASS;
+constexpr uintptr_t kIoavTimingVtableFixture = TB710FU_KC_IOAV_TIMING_VTABLE;
+constexpr uintptr_t kIoavColorVtableFixture = TB710FU_KC_IOAV_COLOR_VTABLE;
+constexpr uintptr_t kIoavColorFactoryFixture = TB710FU_KC_IOAV_COLOR_WITH_CAPABILITIES;
 constexpr uintptr_t kIoavTimingInitWithDataSlot = 0x170;
 constexpr uint16_t kIoavTimingInitWithDataDiversity = 0xf722;
 constexpr uintptr_t kIoavTimingSetColorElementsSlot = 0x1a0;
@@ -300,9 +301,9 @@ constexpr uint16_t kMetaClassBaseDiversity = 0xcda1; /* "_ZTV15OSMetaClassBase" 
  *   setDisplayRefreshProperties(self) publishes IOMFBDisplayRefresh; without it
  *     WindowServer falls back to its own 1/60 s heartbeat.
  *   swap_info_notify_dispatch(self, SwapInfoBlob *) forwards swap statistics. */
-constexpr uintptr_t kLegacySwapNotifyDispatchFixture = 0xfffffe000ac2e678ull;
-constexpr uintptr_t kLegacyRefreshPropertiesFixture = 0xfffffe000ac329d0ull;
-constexpr uintptr_t kLegacySwapInfoDispatchFixture = 0xfffffe000ac2e844ull;
+constexpr uintptr_t kLegacySwapNotifyDispatchFixture = TB710FU_KC_LEGACY_SWAP_NOTIFY_DISPATCH;
+constexpr uintptr_t kLegacyRefreshPropertiesFixture = TB710FU_KC_LEGACY_SET_REFRESH_PROPERTIES;
+constexpr uintptr_t kLegacySwapInfoDispatchFixture = TB710FU_KC_LEGACY_SWAP_INFO_DISPATCH;
 constexpr unsigned kLegacyNotifyObjectOffset = 0x2108;
 
 bool gIoavProbed;
@@ -2338,9 +2339,9 @@ extern "C" void native_legacy_swap_info_dispatch(void *display, void *blob)
 extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *display, uint32_t swapID,
                                                              uint64_t time1, uint64_t time2)
 {
-    /* Native 26C5035r IOMobileFramebufferLegacy::relbufinfo_notify_dispatch
-     * (0xfffffe000ac2e780, client list at display+0x2098). */
-    constexpr uint64_t kLegacyRelbufNotifyFixture = 0xfffffe000ac2e780ULL;
+    /* Native IOMobileFramebufferLegacy::relbufinfo_notify_dispatch, client list
+     * at display+0x2098 (26C5035r and 26C91). */
+    constexpr uint64_t kLegacyRelbufNotifyFixture = TB710FU_KC_LEGACY_RELBUF_NOTIFY_DISPATCH;
     constexpr unsigned kLegacyRelbufClientsOffset = 0x2098u;
     typedef IOReturn (*RelbufFn)(void *, uint32_t, uint64_t, uint64_t);
     RelbufFn relbuf = legacyFamilyFunction<RelbufFn>(kLegacyRelbufNotifyFixture);
