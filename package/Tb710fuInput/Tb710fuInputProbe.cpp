@@ -2651,12 +2651,10 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         (void)tb710fu_backlight_power(false);
         if (tb710fu_gop_sleep_suspend && tb710fu_backlight_is_off()) tb710fu_gop_sleep_suspend();
         if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
-        if (tb710fu_camera_sleep) tb710fu_camera_sleep();
-        const int sensors = tb710fu_sensors_sleep ? tb710fu_sensors_sleep() : -1;
         readRpmhStats(gRpmhBefore);
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
                     armcpu_sleep_stats.entries,
-                    (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED), sensors);
+                    (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
     } else if (message == kIOMessageSystemWillNotSleep) {
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
@@ -2732,7 +2730,6 @@ void registerStandby()
         TB710FU_LOG("standby: wake reasons unavailable (priority interest failed)\n");
     if (!map_region(kRpmhStatsBase, kRpmhStatsBytes, gRpmhStats))
         TB710FU_LOG("standby: AOSS sleep statistics did not map\n");
-    registerSleepDomains();
     __atomic_store_n(&gStandbyFail, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&tb710fu_wake_ready, 1u, __ATOMIC_RELEASE);
     TB710FU_LOG("standby ready: PON + Hall cover (platform-sleep=1)\n");
