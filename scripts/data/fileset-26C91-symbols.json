@@ -1,0 +1,25 @@
+{
+ "inputs": {
+  "kernelcache_sha256": "0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87",
+  "entry": "com.apple.kernel"
+ },
+ "sites": [
+  {
+   "site": "0xfffffe00081d8820",
+   "native_symbol": "_unixnu_kernel_stack_shift",
+   "evidence": "macOS 27.3.1 (26C91) AppleMobileFileIntegrity's only GOT slot for PAGE_SHIFT_CONST. Its only reader is _CEElementIterate (0xfffffe000985d078), the CoreEntitlements DER iterator's stack check, instruction for instruction the 26C5035r one (138 instructions). Bound to unixnu_kernel_stack_shift for the reason recorded in XnuPrelink's 26C5035r fixture."
+  },
+  {
+   "site": "0xfffffe000846eb40",
+   "native_symbol": "_ipc_kernel_map",
+   "addend": 4,
+   "evidence": "macOS 27.3.1 (26C91) FairPlayIOKit __DATA_CONST pointer to 0xfffffe0007e9f5a4, 4 bytes into the 8-byte vm_map_t _ipc_kernel_map (0xfffffe0007e9f5a0)."
+  },
+  {
+   "site": "0xfffffe000846f200",
+   "native_symbol": "_kernel_map",
+   "addend": 4,
+   "evidence": "macOS 27.3.1 (26C91) FairPlayIOKit __DATA_CONST pointer to 0xfffffe0007f2ccec, 4 bytes into the 8-byte vm_map_t _kernel_map (0xfffffe0007f2cce8)."
+  }
+ ]
+}

@@ -15,6 +15,11 @@
       "kernelcache_sha256": "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9",
       "root_image_bytes": 17603493888,
       "root_policies_sha256": "49da45a7bbc6360f50bb3efabae7dc0842513b701bbb1d297cd3bd333923cb68"
+    },
+    "macos-27.3.1-26C91": {
+      "kernelcache_sha256": "0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87",
+      "root_image_bytes": "PENDING-26C91-SYSTEM-IMAGE",
+      "root_policies_sha256": "PENDING-26C91-SYSTEM-IMAGE"
     }
   },
   "xnu_prelink": {
