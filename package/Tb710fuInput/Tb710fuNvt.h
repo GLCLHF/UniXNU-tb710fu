@@ -101,6 +101,16 @@ int tb710fu_nvt_decode_points(const uint8_t *report, size_t bytes,
                               unsigned width, unsigned height,
                               struct tb710fu_nvt_point *points, size_t capacity);
 
+#define TB710FU_NVT_WATCHDOG_FRAMES 10u
+
+/* Armed by a standby wake until the first valid point report, including idle. */
+struct tb710fu_nvt_resume {
+    int armed;
+    unsigned streak;
+};
+
+int tb710fu_nvt_resume_recovery(struct tb710fu_nvt_resume *resume, int count, uint8_t first);
+
 /* One SPI transaction. The driver gives this to GENI; the host tests provide
  * a model. `len` covers the whole transaction including the command byte. */
 struct tb710fu_nvt_bus {

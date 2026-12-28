@@ -69,6 +69,14 @@ void tb710fu_double_tap_wake_set(int enabled);
 int tb710fu_no_sleep_get(void);
 void tb710fu_no_sleep_set(int enabled);
 
+/* One line of text each: system sleep counters and the AOSS sleep statistics. */
+int tb710fu_sleep_stats_text(char *out, size_t size);
+int tb710fu_rpmh_stats_text(char *out, size_t size);
+
+/* Display during system sleep: 0 untouched, 1 panel off, 2 panel off and DPU fetch stopped. */
+int tb710fu_sleep_display_get(void);
+void tb710fu_sleep_display_set(int mode);
+
 /* Active stylus (Lenovo Tab Pen Plus) enable (0/1). */
 int tb710fu_pen_get(void);
 void tb710fu_pen_set(int enabled);

@@ -1250,30 +1250,15 @@ static unsigned dsiCmdBuffer(volatile uint8_t **outVa, uint32_t *outPa)
     return 1u;
 }
 
-static bool dsiSendRefreshBatch(volatile uint32_t *dsi0, volatile uint32_t *dsi1,
-                                volatile uint8_t *buf, uint32_t pa,
-                                uint8_t b2, uint8_t b3)
+/* The payload is already in the command buffer. Linux 0713: commit DSI1 first, then trigger DSI0. */
+static bool dsiCommitBatch(volatile uint32_t *dsi0, volatile uint32_t *dsi1, uint32_t pa, uint32_t bytes)
 {
-    // NT36532 DT fps-to-*-command: four DCS long writes, LAST only on B3.
-    // The DMA word count excludes alignment padding. Commit both links once.
-    volatile uint32_t *w = reinterpret_cast<volatile uint32_t *>(buf);
-    w[0] = 0x40390002u;
-    w[2] = 0x40390002u;
-    w[4] = 0x40390002u;
-    w[6] = 0xc0390002u;
-    w[1] = 0xffff10ffu;
-    w[3] = 0xffff01fbu;
-    w[5] = 0xffff00b2u | (static_cast<uint32_t>(b2) << 8);
-    w[7] = 0xffff00b3u | (static_cast<uint32_t>(b3) << 8);
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    /* Linux 0713: commit DSI1 first, then trigger DSI0. */
     dsi1[0x0110u / 4u] = 3u;
     dsi0[0x0110u / 4u] = 3u;
     volatile uint32_t *const hosts[2] = {dsi1, dsi0};
     for (unsigned h = 0; h < 2u; ++h) {
         hosts[h][0x0048u / 4u] = pa;
-        hosts[h][0x004cu / 4u] = 32u;
+        hosts[h][0x004cu / 4u] = bytes;
         hosts[h][0x01ccu / 4u] |= 0x07u;
         __asm__ volatile("dsb sy" ::: "memory");
         hosts[h][0x0090u / 4u] = 1u;
@@ -1314,8 +1299,9 @@ static unsigned verifyPhysicalRate(unsigned target)
     return measureScanoutHz();
 }
 
-static unsigned dsiSendRefreshDcsPair(volatile uint32_t *dsi0, volatile uint32_t *dsi1,
-                                      unsigned targetHz, bool inBlank = false)
+/* 1 sent, 5 the DMA did not finish, any other value means nothing was sent. */
+static unsigned dsiSendDcsPair(volatile uint32_t *dsi0, volatile uint32_t *dsi1,
+                               const uint32_t *words, unsigned count, bool inBlank)
 {
     volatile uint8_t *buf = nullptr;
     uint32_t pa = 0;
@@ -1328,9 +1314,6 @@ static unsigned dsiSendRefreshDcsPair(volatile uint32_t *dsi0, volatile uint32_t
     const uint32_t origTrig0 = dsi0[0x0084u / 4u], origTrig1 = dsi1[0x0084u / 4u];
     const uint32_t origIntr0 = dsi0[0x0110u / 4u], origIntr1 = dsi1[0x0110u / 4u];
     const uint32_t origClk0 = dsi0[0x011cu / 4u], origClk1 = dsi1[0x011cu / 4u];
-
-    const uint8_t b2 = (targetHz == 144u) ? 0x80u : 0x91u;
-    const uint8_t b3 = (targetHz == 144u) ? 0x00u : 0x40u;
 
     dsi0[0x011cu / 4u] = origClk0 | 0x23fu;
     dsi1[0x011cu / 4u] = origClk1 | 0x23fu;
@@ -1350,7 +1333,10 @@ static unsigned dsiSendRefreshDcsPair(volatile uint32_t *dsi0, volatile uint32_t
     dsi1[0x0110u / 4u] = origIntr1 | 3u;
     __asm__ volatile("dsb sy" ::: "memory");
 
-    const bool ok = dsiSendRefreshBatch(dsi0, dsi1, buf, pa, b2, b3);
+    volatile uint32_t *w = reinterpret_cast<volatile uint32_t *>(buf);
+    for (unsigned i = 0; i < count; ++i) w[i] = words[i];
+    __asm__ volatile("dsb sy" ::: "memory");
+    const bool ok = dsiCommitBatch(dsi0, dsi1, pa, count * 4u);
 
     dsi0[0x0110u / 4u] = (origIntr0 & ~3u) | 1u;
     dsi1[0x0110u / 4u] = (origIntr1 & ~3u) | 1u;
@@ -1366,6 +1352,20 @@ static unsigned dsiSendRefreshDcsPair(volatile uint32_t *dsi0, volatile uint32_t
     dsi1[0x011cu / 4u] = origClk1;
     __asm__ volatile("dsb sy" ::: "memory");
     return ok ? 1u : 5u;
+}
+
+static unsigned dsiSendRefreshDcsPair(volatile uint32_t *dsi0, volatile uint32_t *dsi1,
+                                      unsigned targetHz, bool inBlank = false)
+{
+    // NT36532 DT fps-to-*-command: four DCS long writes, LAST only on B3.
+    // The DMA word count excludes alignment padding. Commit both links once.
+    const uint32_t b2 = (targetHz == 144u) ? 0x80u : 0x91u;
+    const uint32_t b3 = (targetHz == 144u) ? 0x00u : 0x40u;
+    const uint32_t words[8] = {
+        0x40390002u, 0xffff10ffu, 0x40390002u, 0xffff01fbu,
+        0x40390002u, 0xffff00b2u | (b2 << 8), 0xc0390002u, 0xffff00b3u | (b3 << 8),
+    };
+    return dsiSendDcsPair(dsi0, dsi1, words, 8u, inBlank);
 }
 
 /* Lenovo TB710FU NT36532 HFP-DFPS (verified in stock msm_drm.ko
@@ -1501,14 +1501,127 @@ static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
     return -5;
 }
 
+/* Both DSI hosts and the command buffer are shared by boot, CDC and sleep. */
+static bool gDsiBusy;
+
 extern "C" int tb710fu_panel_switch_hz(unsigned targetHz)
 {
-    /* Both DSI hosts and the command buffer are shared by boot and CDC. */
-    static bool switching;
-    if (__atomic_test_and_set(&switching, __ATOMIC_ACQUIRE)) return -6;
+    if (__atomic_test_and_set(&gDsiBusy, __ATOMIC_ACQUIRE)) return -6;
     const int rc = tb710fu_panel_switch_hz_impl(targetHz, true);
-    __atomic_clear(&switching, __ATOMIC_RELEASE);
+    __atomic_clear(&gDsiBusy, __ATOMIC_RELEASE);
     return rc;
+}
+
+/* System sleep. Origin: limingerf/UniXNU-tb710fu a1ee20e (DCS 0x28/0x29, vblank mask).
+ * The short packet differs from it: Linux dsi_host.c sets bit 30 of the header word
+ * only for long packets, so a DT 0x05 write is 0x80050000 | cmd. */
+static int gSleepDisplayMode = -1;
+static bool gSleepPanelOff;
+static bool gSleepDpuBlank;
+
+extern "C" int tb710fu_sleep_display_get(void)
+{
+    int mode = __atomic_load_n(&gSleepDisplayMode, __ATOMIC_ACQUIRE);
+    if (mode < 0) {
+        mode = 1;
+        PE_parse_boot_argn("tb710fu-sleep-display", &mode, sizeof(mode));
+        if (mode < 0 || mode > 2) mode = 1;
+        __atomic_store_n(&gSleepDisplayMode, mode, __ATOMIC_RELEASE);
+    }
+    return mode;
+}
+
+extern "C" void tb710fu_sleep_display_set(int mode)
+{
+    __atomic_store_n(&gSleepDisplayMode, mode, __ATOMIC_RELEASE);
+}
+
+static bool dsiAcquire(void)
+{
+    for (unsigned i = 0; i < 100u; ++i) {
+        if (!__atomic_test_and_set(&gDsiBusy, __ATOMIC_ACQUIRE)) return true;
+        IOSleep(2);
+    }
+    return false;
+}
+
+static unsigned dsiSendShortDcs(uint8_t cmd)
+{
+    volatile uint32_t *dsi = dsiHostWindow();
+    if (!dsi) return 2u;
+    if ((dsi[0x0004u / 4u] & 3u) != 3u || (dsi[0x2004u / 4u] & 3u) != 3u) return 3u;
+    const uint32_t word = 0x80050000u | cmd;
+    return dsiSendDcsPair(dsi, dsi + (0x2000u / 4u), &word, 1u, false);
+}
+
+/* Detach every pipe from the mixers so the DPU outputs its border colour and stops
+ * reading the framebuffer. Offsets are Linux dpu_hw_ctl.c for the SM8650 CTL blocks. */
+static void dpuFetchBlank(bool blank)
+{
+    static constexpr uint32_t kStage[5] = {0x000u, 0x040u, 0x070u, 0x0a0u, 0x0b8u};
+    static uint32_t saved[4][5][4], savedPipes[4], flush[4];
+    volatile uint32_t *ctl = scanoutCtl();
+    if (!ctl || gSleepDpuBlank == blank) return;
+    for (unsigned c = 0; c < 4u; ++c) {
+        volatile uint32_t *r = ctl + (0x15000u + c * 0x1000u) / 4u;
+        if (blank) {
+            flush[c] = 0u;
+            if (!r[0x0f4u / 4u]) continue; /* no active interface */
+            savedPipes[c] = r[0x0fcu / 4u];
+            for (unsigned lm = 0; lm < 4u; ++lm) {
+                uint32_t used = 0u;
+                for (unsigned s = 0; s < 5u; ++s) used |= saved[c][s][lm] = r[kStage[s] / 4u + lm];
+                if (used) flush[c] |= 1u << (6u + lm);
+            }
+            if (!flush[c]) continue;
+            flush[c] |= 1u << 17;
+        }
+        if (!flush[c]) continue;
+        for (unsigned lm = 0; lm < 4u; ++lm) {
+            if (!(flush[c] & (1u << (6u + lm)))) continue;
+            for (unsigned s = 0; s < 5u; ++s)
+                r[kStage[s] / 4u + lm] = blank ? (s == 0u ? 1u << 24 : 0u) : saved[c][s][lm];
+        }
+        r[0x0fcu / 4u] = blank ? 0u : savedPipes[c];
+        __asm__ volatile("dsb sy" ::: "memory");
+        r[0x018u / 4u] = flush[c];
+        __asm__ volatile("dsb sy" ::: "memory");
+        for (unsigned i = 0; i < 400u && (r[0x018u / 4u] & flush[c]); ++i) IODelay(50);
+    }
+    gSleepDpuBlank = blank;
+}
+
+/* Call with the backlight already off. */
+extern "C" void tb710fu_gop_sleep_suspend(void)
+{
+    const int mode = tb710fu_sleep_display_get();
+    if (mode == 0 || !dsiAcquire()) return;
+    if (!gSleepPanelOff) {
+        tb710fu_vblank_switch_quiet(true);
+        const unsigned rc = dsiSendShortDcs(0x28u);
+        /* After a timeout the panel may still have taken the command. */
+        gSleepPanelOff = rc == 1u || rc == 5u;
+        if (!gSleepPanelOff) tb710fu_vblank_switch_quiet(false);
+        else if (mode == 2) dpuFetchBlank(true);
+        printf("TB710FU GopDisplay: sleep display off rc=%u dpu_blank=%u\n", rc, gSleepDpuBlank ? 1u : 0u);
+    }
+    __atomic_clear(&gDsiBusy, __ATOMIC_RELEASE);
+}
+
+/* Runs before every backlight power-on; does nothing unless the panel was put to sleep. */
+extern "C" void tb710fu_gop_sleep_resume(void)
+{
+    if (!__atomic_load_n(&gSleepPanelOff, __ATOMIC_ACQUIRE) || !dsiAcquire()) return;
+    if (gSleepPanelOff) {
+        dpuFetchBlank(false);
+        unsigned rc = 0u;
+        for (unsigned i = 0; i < 3u && rc != 1u; ++i) rc = dsiSendShortDcs(0x29u);
+        tb710fu_vblank_switch_quiet(false);
+        /* Stay marked on failure so the next power-on tries again. */
+        __atomic_store_n(&gSleepPanelOff, rc != 1u, __ATOMIC_RELEASE);
+        printf("TB710FU GopDisplay: resume display on rc=%u\n", rc);
+    }
+    __atomic_clear(&gDsiBusy, __ATOMIC_RELEASE);
 }
 
 /* Hardware vblank.

@@ -398,6 +398,48 @@ static void nvt_make_frame(struct nvt_model *model, uint32_t event_buf, unsigned
     frame[peek + TB710FU_NVT_PEEK_TYPE] = (uint8_t)type;
 }
 
+static void test_nvt_resume_recovery(void)
+{
+    struct tb710fu_nvt_resume resume = {0};
+    struct tb710fu_nvt_point points[TB710FU_NVT_MAX_CONTACTS];
+    uint8_t report[TB710FU_NVT_POINT_REPORT_BYTES] = {0};
+    unsigned i;
+    int count;
+
+    memset(report, 0x77, 6);
+    count = tb710fu_nvt_decode_points(report, sizeof(report), 3200u, 2000u,
+                                      points, TB710FU_NVT_MAX_CONTACTS);
+    CHECK_EQ(count, TB710FU_NVT_ERR_FRAME);
+    for (i = 0; i < 10u; ++i)
+        CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
+
+    resume.armed = 1;
+    for (i = 0; i < 9u; ++i)
+        CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, TB710FU_NVT_ERR_BUS, 0), 0);
+    CHECK_EQ(resume.streak, 0u);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, 0xfdu), 0);
+    CHECK_EQ(resume.streak, 0u);
+    for (i = 0; i < 9u; ++i)
+        CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 1);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 1);
+    CHECK_EQ(resume.streak, 10u);
+
+    /* A partial marker is a normal idle report. It ends the wake window. */
+    report[5] = 0u;
+    count = tb710fu_nvt_decode_points(report, sizeof(report), 3200u, 2000u,
+                                      points, TB710FU_NVT_MAX_CONTACTS);
+    CHECK_EQ(count, 0);
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, count, report[0]), 0);
+    CHECK_EQ(resume.armed, 0);
+    CHECK_EQ(resume.streak, 0u);
+    resume.armed = 1;
+    CHECK_EQ(tb710fu_nvt_resume_recovery(&resume, 1, 0x09u), 0);
+    CHECK_EQ(resume.armed, 0);
+}
+
 static void test_nvt(void)
 {
     static struct nvt_model model;
@@ -1217,6 +1259,7 @@ int main(void)
     test_backlight_panel();
     test_geni();
     test_nvt();
+    test_nvt_resume_recovery();
     test_tracker();
     test_hid();
     test_input_bootargs();
