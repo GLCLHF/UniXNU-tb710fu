@@ -50,6 +50,52 @@ struct Tb710fuCoverPolicy {
     }
 };
 
+// Power key as an interrupt: PMK8550 PON bit 7 -> SPMI arbiter summary -> PDC pin 1 -> SPI 481.
+// Route: live.dts spmi@c42d000 interrupts-extended <pdc 1 4>, qcom,pdc-ranges <0 480 94>.
+// Registers: Linux v6.12 spmi-pmic-arb.c (v7) and qcom-pdc.c.
+struct Tb710fuKeyIrq {
+    static constexpr uint32_t kIntid = 32u + 481u;
+    static constexpr uint32_t kPdcPin = 1u;
+    static constexpr uint32_t kPdcEnableBank = 0x10u, kPdcConfig = 0x110u, kPdcVersion = 0x1000u;
+    static constexpr uint32_t kPdcVersion32 = 0x30200u;
+    static constexpr uint32_t kPdcLevelHigh = 4u, kPdcTypeMask = 7u, kPdcEnable = 1u << 3;
+    static constexpr uint32_t kAccEnable = 0x100u, kIrqStatus = 0x104u, kIrqClear = 0x108u;
+    static constexpr uint32_t kIrqOwner = 1u << 24;
+    static constexpr uint8_t kSetType = 0x11u, kPolarityHigh = 0x12u, kPolarityLow = 0x13u;
+    static constexpr uint8_t kLatchedClear = 0x14u, kEnableSet = 0x15u;
+    static constexpr uint8_t kKey = 1u << 7;
+
+    // Rising edge only, so releasing the key that started the sleep is not a wake.
+    // Io: read8, write8 (0 on success), channelWrite, pdcRead, pdcWrite. Returns 0 or the failed step.
+    template <class Io> static int arm(Io &io)
+    {
+        uint8_t type = 0, high = 0, low = 0, enabled = 0;
+        if (io.read8(kSetType, &type)) return 1;
+        if (io.read8(kPolarityHigh, &high)) return 2;
+        if (io.read8(kPolarityLow, &low)) return 3;
+        if (io.write8(kSetType, static_cast<uint8_t>(type | kKey))) return 4;
+        if (io.write8(kPolarityHigh, static_cast<uint8_t>(high | kKey))) return 5;
+        if (io.write8(kPolarityLow, static_cast<uint8_t>(low & ~kKey))) return 6;
+
+        const uint32_t version = io.pdcRead(kPdcVersion);
+        if (version == 0u || version == UINT32_MAX) return 7;
+        const uint32_t config = kPdcConfig + 4u * kPdcPin;
+        uint32_t value = (io.pdcRead(config) & ~kPdcTypeMask) | kPdcLevelHigh;
+        if (version >= kPdcVersion32) {
+            io.pdcWrite(config, value | kPdcEnable);
+        } else {
+            io.pdcWrite(config, value);
+            io.pdcWrite(kPdcEnableBank, io.pdcRead(kPdcEnableBank) | 1u << kPdcPin);
+        }
+
+        io.channelWrite(kAccEnable, 1u);
+        if (io.read8(kEnableSet, &enabled)) return 8;
+        if (enabled & kKey) return 0;
+        if (io.write8(kLatchedClear, kKey)) return 9;
+        return io.write8(kEnableSet, kKey) ? 10 : 0;
+    }
+};
+
 // One 32-byte record of the AOSS sleep statistics (Linux qcom_stats.c, "qcom,rpmh-stats").
 struct Tb710fuRpmhRecord {
     uint32_t type, count;

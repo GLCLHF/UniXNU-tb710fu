@@ -127,6 +127,16 @@ def transform_armcpu(text):
          '    st.phase = 5;\n'
          '    return;\n'
          '  }'),
+        # kern.tb710fu_sleep_deep: the board chooses key interrupt or poll for each sleep. An armed
+        # wake source turns the poll off, so it always comes with a wake-after deadline.
+        ('static void sleepBootWait (void)\n{\n',
+         'extern "C" uint32_t tb710fu_standby_select (void) __attribute__((weak_import));\n'
+         'static void sleepBootWait (void)\n{\n'),
+        ('  armcpu_sleep_keep (saved, board',
+         '  const uint32_t boardWakeAfterS = &tb710fu_standby_select != nullptr ? tb710fu_standby_select () : 0;\n'
+         '  armcpu_sleep_keep (saved, board'),
+        ('armcpu_sleep_deadline (start, gSleepWakeAfterS, gCounterHz);',
+         'armcpu_sleep_deadline (start, armcpu_sleep_armed (keep) && boardWakeAfterS != 0 ? boardWakeAfterS : gSleepWakeAfterS, gCounterHz);'),
         ('        board->tick ();',
          '        if (board->should_wake (kVirtualTimerPpi)) { reason = ArmcpuWakeSource; }'),
         ('      if (event == ArmcpuTimerWake) {',
