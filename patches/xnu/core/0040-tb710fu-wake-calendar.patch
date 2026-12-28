@@ -7,20 +7,20 @@ calendar with PEGetUTCTimeOfDay(), which is the constant build-date floor here, 
 sleep of zero. The board now measures the sleep; when it cannot, the XNU path is unchanged.
 
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
-index 004f4ab..be49283 100644
+index 7251f88..a4e826c 100644
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -566,6 +566,9 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
- static uint32_t         gNoIdleFlag = 0;
- static uint32_t         gSleepDisabledFlag = 0;
- extern "C" unsigned int tb710fu_wake_ready;
+@@ -569,6 +569,9 @@ extern "C" unsigned int tb710fu_wake_ready;
+ // Set by kern.tb710fu_no_sleep: the lid state is still published, but closing it does not sleep.
+ extern "C" unsigned int tb710fu_clamshell_hold;
+ unsigned int            tb710fu_clamshell_hold = 0;
 +#if defined(XNU_TB710FU_INPUT) && XNU_TB710FU_INPUT
 +extern "C" void tb710fu_rtc_sleep_begin(void);
 +#endif
  static uint32_t         gSwdPanic = 1;
  static uint32_t         gSwdSleepTimeout = 0;
  static uint32_t         gSwdWakeTimeout = 0;
-@@ -3215,6 +3218,9 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+@@ -3218,6 +3221,9 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
  		}
  #endif
  
