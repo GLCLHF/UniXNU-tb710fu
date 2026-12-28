@@ -24,6 +24,8 @@ PATCHES = (
     ROOT / 'patches/ufs/0015-tb710fu-atomic-slot-count.patch',
     ROOT / 'patches/ufs/0016-tb710fu-stream-prdt.patch',
     ROOT / 'patches/ufs/0017-tb710fu-read-pipeline-4k.patch',
+    ROOT / 'patches/ufs/0018-tb710fu-prdt-4k-translation-fixture.patch',
+    ROOT / 'patches/ufs/0019-tb710fu-drain-pipelined-reads-on-remap.patch',
 )
 
 
