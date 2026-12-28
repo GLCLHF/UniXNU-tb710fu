@@ -49,8 +49,9 @@ C_SOURCES = [PACKAGE / name for name in (
     'Tb710fuHid.c',
     'Tb710fuSpmi.c',
     'Tb710fuKeys.c',
+    'Tb710fuRtcCore.c',
 )]
-BSD_SOURCES = [PACKAGE / 'Tb710fuBacklightControl.c']
+BSD_SOURCES = [PACKAGE / name for name in ('Tb710fuBacklightControl.c', 'Tb710fuRtc.c')]
 CPP_SOURCES = [PACKAGE / name for name in (
     'Tb710fuInputProbe.cpp',
     'Tb710fuBacklightPm.cpp',
@@ -60,7 +61,7 @@ HEADERS = [PACKAGE / name for name in (
     'Tb710fuInput.h', 'Tb710fuMem.h', 'Tb710fuGeni.h', 'GeniI2c.h', 'Tb710fuPogo.h',
     'Tb710fuBacklightCore.h', 'Tb710fuBacklightControl.h', 'Tb710fuNvt.h', 'Tb710fuNvtFirmware.h',
     'Tb710fuTracker.h', 'Tb710fuHid.h', 'Tb710fuSpmi.h', 'Tb710fuKeys.h',
-    'Opd2515TouchProto.h', 'Opd2515TouchGesture.h', 'Opd2515KbdProto.h',
+    'Tb710fuRtcCore.h', 'Opd2515TouchProto.h', 'Opd2515TouchGesture.h', 'Opd2515KbdProto.h',
 )]
 
 # The table is generated from this image; check-tb710fu-input-host.py re-proves it.

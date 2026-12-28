@@ -1,0 +1,110 @@
+Subject: [PATCH] TB710FU: advance the calendar by the measured sleep on wake
+
+Origin-Commit: none (new; the calendar update follows clock_wakeup_calendar_hwclock())
+Upstream-Ref: apple-oss-distributions/xnu@ac9718fb1af618d5ce8678d0dc6e8a58f252216f
+Reason: without HAS_CONTINUOUS_HWCLOCK or kern.monotonicclock_usecs the wake path compares the
+calendar with PEGetUTCTimeOfDay(), which is the constant build-date floor here, and records a
+sleep of zero. The board now measures the sleep; when it cannot, the XNU path is unchanged.
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 004f4ab..be49283 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -566,6 +566,9 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
+ extern "C" unsigned int tb710fu_wake_ready;
++#if defined(XNU_TB710FU_INPUT) && XNU_TB710FU_INPUT
++extern "C" void tb710fu_rtc_sleep_begin(void);
++#endif
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -3215,6 +3218,9 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+ 		}
+ #endif
+ 
++#if defined(XNU_TB710FU_INPUT) && XNU_TB710FU_INPUT
++		tb710fu_rtc_sleep_begin();
++#endif
+ 		getPlatform()->sleepKernel();
+ 
+ 		// The CPU(s) are off at this point,
+diff --git a/osfmk/kern/clock.c b/osfmk/kern/clock.c
+index 119f8ba..33b4f74 100644
+--- a/osfmk/kern/clock.c
++++ b/osfmk/kern/clock.c
+@@ -1154,7 +1154,7 @@ clock_initialize_calendar(void)
+ #endif
+ }
+ 
+-#if HAS_CONTINUOUS_HWCLOCK
++#if HAS_CONTINUOUS_HWCLOCK || (defined(XNU_TB710FU_INPUT) && XNU_TB710FU_INPUT)
+ 
+ static void
+ scale_sleep_time(void)
+@@ -1181,6 +1181,49 @@ scale_sleep_time(void)
+ 	bintime_add(&clock_calend.bintime, &sleep_time);
+ }
+ 
++#endif
++
++#if defined(XNU_TB710FU_INPUT) && XNU_TB710FU_INPUT
++/* The board measures the sleep (generic timer checked against the PMIC RTC). FALSE: not measured. */
++extern boolean_t tb710fu_rtc_sleep_end(uint64_t *ticks);
++
++static void
++clock_wakeup_calendar_measured(uint64_t slept)
++{
++	spl_t   s;
++
++	s = splclock();
++	clock_lock();
++
++	commpage_disable_timestamp();
++
++	mach_absolutetime_last_sleep = slept;
++	mach_absolutetime_asleep += slept;
++
++	scale_sleep_time();
++
++	KDBG_RELEASE(MACHDBG_CODE(DBG_MACH_CLOCK, MACH_EPOCH_CHANGE),
++	    (uintptr_t)mach_absolutetime_last_sleep,
++	    (uintptr_t)mach_absolutetime_asleep,
++	    (uintptr_t)(mach_absolutetime_last_sleep >> 32),
++	    (uintptr_t)(mach_absolutetime_asleep >> 32));
++
++	commpage_update_mach_continuous_time(mach_absolutetime_asleep);
++	adjust_cont_time_thread_calls();
++
++	clock_unlock();
++	splx(s);
++
++	host_notify_calendar_change();
++
++#if CONFIG_DTRACE
++	clock_track_calend_nowait();
++#endif
++}
++#endif /* XNU_TB710FU_INPUT */
++
++#if HAS_CONTINUOUS_HWCLOCK
++
+ static void
+ clock_wakeup_calendar_hwclock(void)
+ {
+@@ -1443,6 +1486,14 @@ done:
+ void
+ clock_wakeup_calendar(void)
+ {
++#if defined(XNU_TB710FU_INPUT) && XNU_TB710FU_INPUT
++	uint64_t slept = 0;
++
++	if (tb710fu_rtc_sleep_end(&slept)) {
++		clock_wakeup_calendar_measured(slept);
++		return;
++	}
++#endif
+ #if HAS_CONTINUOUS_HWCLOCK
+ #if HIBERNATION_USES_LEGACY_CLOCK
+ 	if (gIOHibernateState) {
