@@ -1198,6 +1198,7 @@ bool ensure_hid_family(void)
 /* ---- touch path ---- */
 
 void touch_loop(void);
+uint32_t gTouchResume; // set by a standby wake
 
 void touch_thread_entry(void *, wait_result_t)
 {
@@ -1853,6 +1854,7 @@ void touch_loop(void)
     uint64_t warmPollTicks = 0, lastContact = 0;
     uint64_t recoveryCooldownTicks = 0, lastRecoveryMach = 0;
     unsigned watchdogStreak = 0u;
+    tb710fu_nvt_resume resume{};
     bool dtwDown = false;
     uint64_t dtwDownNs = 0u;
     uint16_t dtwDownX = 0u, dtwDownY = 0u;
@@ -1950,6 +1952,11 @@ void touch_loop(void)
         }
         dtwDown = false;
         dtwHaveFirst = false;
+        // Origin: limingerf/UniXNU-tb710fu 1ac83ab. Left pending while the panel is dark.
+        if (__atomic_exchange_n(&gTouchResume, 0u, __ATOMIC_ACQ_REL)) {
+            resume = {1, 0u};
+            __atomic_store_n(&gPenDirty, 1u, __ATOMIC_RELEASE);
+        }
         struct tb710fu_nvt_point rawPoints[TB710FU_NVT_MAX_CONTACTS];
         struct tb710fu_track_point points[TB710FU_TRACK_SLOTS];
         int count;
@@ -1957,6 +1964,7 @@ void touch_loop(void)
 
         if (tb710fu_nvt_read(&gChip, gChip.event_buf, reportBuf, sizeof(reportBuf)) !=
             TB710FU_NVT_OK) {
+            resume.streak = 0u;
             errors++;
             __atomic_store_n(&gTouchErrors, errors, __ATOMIC_RELAXED);
             if (errors == 1u || (errors % 100u) == 0u)
@@ -1980,23 +1988,28 @@ void touch_loop(void)
         count = tb710fu_nvt_decode_points(reportBuf, sizeof(reportBuf),
                                           TB710FU_PANEL_WIDTH, TB710FU_PANEL_HEIGHT,
                                           rawPoints, TB710FU_NVT_MAX_CONTACTS);
+        const bool resumeRecovery = tb710fu_nvt_resume_recovery(&resume, count, reportBuf[0]);
         if (count == TB710FU_NVT_ERR_FRAME) {
             if (reportBuf[0] == 0x77u) {
-                IOSleep(10);
-                continue;
+                if (!resumeRecovery || tb710fu_backlight_is_off()) {
+                    IOSleep(10);
+                    continue;
+                }
+            } else {
+                watchdogStreak++;
             }
             errors++;
-            watchdogStreak++;
             __atomic_store_n(&gTouchErrors, errors, __ATOMIC_RELAXED);
             if (errors == 1u || (errors % 100u) == 0u)
                 TB710FU_LOG("touch: controller recovery/watchdog report (%u) byte0=0x%02x\n",
                             errors, reportBuf[0]);
-            if (watchdogStreak >= 10u && gTouchFw && gTouchFwBytes > 0u) {
+            if ((resumeRecovery || watchdogStreak >= TB710FU_NVT_WATCHDOG_FRAMES) && gTouchFw && gTouchFwBytes > 0u) {
                 const uint64_t now = mach_absolute_time();
                 if (lastRecoveryMach == 0u || now < lastRecoveryMach ||
                     (now - lastRecoveryMach) >= recoveryCooldownTicks) {
                     lastRecoveryMach = now;
                     watchdogStreak = 0u;
+                    resume.streak = 0u;
                     if (pointerId != 0u) {
                         pointer_submit(0, pointerX, pointerY);
                         pointerId = 0u;
@@ -2420,6 +2433,7 @@ void restoreStandby()
     __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
     // Consumed by the normal poller before it can submit another HID report.
     __atomic_store_n(&gKeyResume, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTouchResume, 1u, __ATOMIC_RELEASE);
 }
 
 const armcpu_sleep_board gStandbyBoard = {

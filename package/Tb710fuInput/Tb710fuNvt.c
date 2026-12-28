@@ -548,6 +548,19 @@ int tb710fu_nvt_download_firmware(struct tb710fu_nvt_chip *chip, const uint8_t *
     return diag->rc ? diag->rc : TB710FU_NVT_ERR_TIMEOUT;
 }
 
+int tb710fu_nvt_resume_recovery(struct tb710fu_nvt_resume *resume, int count, uint8_t first)
+{
+    if (count >= 0) resume->armed = 0;
+    /* ERR_FRAME means the decoder checked all six marker bytes. Read errors
+     * and watchdog frames break the run without completing the wake. */
+    if (!resume->armed || count != TB710FU_NVT_ERR_FRAME || first != 0x77u) {
+        resume->streak = 0u;
+        return 0;
+    }
+    if (resume->streak < TB710FU_NVT_WATCHDOG_FRAMES) resume->streak++;
+    return resume->streak == TB710FU_NVT_WATCHDOG_FRAMES;
+}
+
 int tb710fu_nvt_decode_points(const uint8_t *report, size_t bytes,
                               unsigned width, unsigned height,
                               struct tb710fu_nvt_point *points, size_t capacity)
