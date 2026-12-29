@@ -349,7 +349,13 @@ public:
 
     void free() override {
         streamerStop = true;
-        ctrlThreadStop = true;
+        if (qLock) {
+            IOLockLock(qLock);
+            ctrlThreadStop = true;
+            IOLockWakeup(qLock, &ctrlDoneCnt, false);
+            while (ctrlThreadRunning) IOLockSleep(qLock, &ctrlThreadRunning, THREAD_UNINT);
+            IOLockUnlock(qLock);
+        }
         if (yuy2Buf) { IOFreeData(yuy2Buf, kUvcFrameBytes); yuy2Buf = nullptr; }
         if (qLock) { IOLockFree(qLock); qLock = nullptr; }
         super::free();
@@ -377,22 +383,23 @@ public:
     }
 
     void ctrlCompleterLoop() {
+        IOLockLock(qLock);
         while (!ctrlThreadStop) {
-            void *req = nullptr;
-            IOLockLock(qLock);
-            if (ctrlDoneCnt > 0) {
-                req = ctrlDoneQ[0];
-                for (size_t i = 1; i < ctrlDoneCnt; ++i) ctrlDoneQ[i - 1] = ctrlDoneQ[i];
-                --ctrlDoneCnt;
+            if (ctrlDoneCnt == 0) {
+                IOLockSleep(qLock, &ctrlDoneCnt, THREAD_UNINT);
+                continue;
             }
+            void *req = ctrlDoneQ[0];
+            for (size_t i = 1; i < ctrlDoneCnt; ++i) ctrlDoneQ[i - 1] = ctrlDoneQ[i];
+            --ctrlDoneCnt;
             IOLockUnlock(qLock);
-            if (req) {
-                completeReqOnWorkLoop(req);
-                gUvcStats.ctrlDone++;
-            } else {
-                IOSleep(1);
-            }
+            completeReqOnWorkLoop(req);
+            gUvcStats.ctrlDone++;
+            IOLockLock(qLock);
         }
+        ctrlThreadRunning = false;
+        IOLockWakeup(qLock, &ctrlThreadRunning, false);
+        IOLockUnlock(qLock);
     }
 
     IOReturn HC_CREATE_PORTS() override {
@@ -613,6 +620,7 @@ public:
         IOLockLock(qLock);
         if (ctrlDoneCnt < kMaxQueue) {
             ctrlDoneQ[ctrlDoneCnt++] = req;
+            IOLockWakeup(qLock, &ctrlDoneCnt, true);
             IOLockUnlock(qLock);
         } else {
             IOLockUnlock(qLock);
@@ -694,6 +702,7 @@ public:
                 IOLockLock(qLock);
                 if (ctrlDoneCnt < kMaxQueue) {
                     ctrlDoneQ[ctrlDoneCnt++] = toAbort[i];
+                    IOLockWakeup(qLock, &ctrlDoneCnt, true);
                     IOLockUnlock(qLock);
                     continue;
                 }
