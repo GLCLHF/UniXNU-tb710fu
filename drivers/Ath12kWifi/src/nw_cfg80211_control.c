@@ -424,8 +424,8 @@ static int request_locked(struct cfg80211_registered_device *rdev, const struct 
   case NW_CONTROL_SCAN: {
     int rc = scan(rdev, request);
     if (rc) lx_log(4, "wifi: scan rejected gen=%llu rc=%d", (unsigned long long)generation, rc);
-    /* When busy, the scan in flight still reports its end. */
-    if (rc && rc != -EBUSY && observer.event) observer.event(NW_CONTROL_SCAN, rc, request);
+    /* A scan in flight, or its parked message, still reports an end. */
+    if (rc && !rdev->scan_req && !rdev->scan_msg && observer.event) observer.event(NW_CONTROL_SCAN, rc, request);
     return common_error(rc);
   }
   case NW_CONTROL_GET_BSS: return get_bss(rdev, request, reply);

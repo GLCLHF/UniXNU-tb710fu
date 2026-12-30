@@ -552,7 +552,12 @@ static void refused_scan(void) {
   memzero_explicit(&ui, sizeof(ui)); status.state = NW_STA_SCANNING; bss_count = 1;
   event(NW_CONTROL_SCAN, -EINVAL, &view);
   assert(!scan_waiting && scan_completions == before + 1 && status.state == NW_STA_IDLE && bss_count == 1 && nw_wifi_stats.scans == scans);
-  ticks += SCAN_DEADLINE_MS + 1; nw_mainline_run(); assert(scan_completions == before + 1); /* no second answer */
+  /* A repeat within a second is answered a second later, not at once. */
+  ticks += 5; assert(!nw_wifi_menu_scan(NULL, 0)); memzero_explicit(&ui, sizeof(ui));
+  event(NW_CONTROL_SCAN, -EINVAL, &view); assert(scan_waiting && scan_completions == before + 1);
+  ticks += REFUSED_INTERVAL_MS - 1; nw_mainline_run(); assert(scan_waiting);
+  ticks++; nw_mainline_run(); assert(!scan_waiting && scan_completions == before + 2);
+  ticks += SCAN_DEADLINE_MS + 1; nw_mainline_run(); assert(scan_completions == before + 2); /* no second answer */
   assert(!nw_wifi_menu_scan(NULL, 0)); memzero_explicit(&ui, sizeof(ui)); scan_waiting = false; bss_count = 0;
   puts("PASS: a refused scan answers its caller at once");
 }

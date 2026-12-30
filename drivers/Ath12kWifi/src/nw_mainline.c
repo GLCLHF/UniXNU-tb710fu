@@ -22,7 +22,9 @@ static u64 bss_snapshot_ms;
 struct ui_request { u64 hint_until; unsigned operation, frequency; u8 ssid[32], ssid_length, bssid[6], has_bssid; char password[64]; u8 password_length, enabled; };
 static struct ui_request ui;
 static struct { bool pending, enabled, transition, applied; unsigned revision; } radio;
-static u64 scan_deadline;
+static u64 scan_deadline, refused_ms;
+static bool refused_once;
+#define REFUSED_INTERVAL_MS 1000u
 /* Only non-cached menu requests may trigger an associated scan. Give a new
  * link time to finish address setup, and bound retries even after an abort. */
 #define MENU_SCAN_SETTLE_MS 10000u
@@ -295,9 +297,13 @@ static void event(unsigned operation, int result, const struct nw_control_view *
   if (operation == NW_CONTROL_SCAN) {
     /* Refused, so no SCAN_DONE follows. A request still queued here is not the refused one. */
     lx_shared_spin_lock(&boundary_lock);
-    const bool answer = scan_waiting && ui.operation != NW_CONTROL_SCAN_REQUEST;
+    bool answer = scan_waiting && ui.operation != NW_CONTROL_SCAN_REQUEST;
     if (answer) {
-      nw_scan_narrow_refused(&narrow); scan_waiting = false;
+      const u64 now = lx_now_ms(); nw_scan_narrow_refused(&narrow);
+      /* airportd repeats a failed scan at once: let repeats wait for a short deadline. */
+      if (refused_once && now - refused_ms < REFUSED_INTERVAL_MS) { scan_deadline = min_t(u64, scan_deadline, now + REFUSED_INTERVAL_MS); answer = false; }
+      else scan_waiting = false;
+      refused_once = true; refused_ms = now;
       if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
     }
     lx_shared_spin_unlock(&boundary_lock);
@@ -398,7 +404,7 @@ int nw_mainline_init(void) {
   bsses = kcalloc(UI_BSS_MAX, sizeof(*bsses), GFP_KERNEL);
   if (!bsses) return -ENOMEM;
   memset(&supplicant, 0, sizeof(supplicant)); memset(&narrow, 0, sizeof(narrow)); memset(&scan_ssid, 0, sizeof(scan_ssid));
-  slept_ms = clock_lead_ms = 0; spare_tried = sleep_tracked = false;
+  slept_ms = clock_lead_ms = 0; spare_tried = sleep_tracked = refused_once = false;
   const struct nw_cfg80211_observer callbacks = { .ready = ready, .event = event, .channels = update_channels, .attempt = note_attempt,
     .scan_plan = scan_plan, .scan_begin = scan_begin };
   nw_cfg80211_observe(&callbacks);

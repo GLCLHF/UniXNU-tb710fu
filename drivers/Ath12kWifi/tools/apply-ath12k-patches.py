@@ -20,7 +20,7 @@ patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
            ("ath12k-station-vdev-start-once.patch", ["core.h", "mac.c"]),
            ("ath12k-5ghz-reg-range.patch", ["reg.c"]),
            ("ath12k-scan-counters.patch", ["wmi.c"]),
-           ("ath12k-country-scan-hold.patch", ["mac.c"])]
+           ("ath12k-country-scan-hold.patch", ["mac.c", "wmi.c"])]
 for name, targets in patches:
     patch = root / "tools/patches" / name
     inputs = {}

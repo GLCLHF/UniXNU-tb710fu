@@ -24,3 +24,18 @@
  		ar->vdev_id_11d_scan = vdev_id;
  		if (ar->state_11d == ATH12K_11D_PREPARING)
  			ar->state_11d = ATH12K_11D_RUNNING;
+--- a/wmi.c
++++ b/wmi.c
+@@ -6858,6 +6858,12 @@
+ 		complete(&ar->completed_11d_scan);
+ 	}
+ 
++	{
++		extern void nw_wmi_country_done(void);
++
++		nw_wmi_country_done();
++	}
++
+ 	queue_work(ab->workqueue, &ab->update_11d_work);
+ 
+ 	return 0;

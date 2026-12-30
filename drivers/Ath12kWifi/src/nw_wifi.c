@@ -84,12 +84,16 @@ bool nw_wmi_country_due(void) {
   return due;
 }
 void nw_wmi_country_sent(void) {
-  nw_country_sent(&country, lx_boottime_ns() / 1000000ULL);
+  nw_country_sent(&country);
   lx_log(6, "wifi: country scan started");
 }
+void nw_wmi_country_done(void) { nw_country_done(&country, lx_boottime_ns() / 1000000ULL); }
 void nw_wifi_country_hold_set(int enabled) { __atomic_store_n(&country_hold, enabled != 0, __ATOMIC_RELEASE); }
 int nw_wifi_country_hold_get(void) { return __atomic_load_n(&country_hold, __ATOMIC_ACQUIRE); }
-void nw_wifi_country_stats_get(uint32_t *sent, uint32_t *held) { *sent = country.sent; *held = country.held; }
+void nw_wifi_country_stats_get(uint32_t *sent, uint32_t *done, uint32_t *held) {
+  *sent = __atomic_load_n(&country.sent, __ATOMIC_RELAXED); *done = __atomic_load_n(&country.done, __ATOMIC_RELAXED);
+  *held = __atomic_load_n(&country.held, __ATOMIC_RELAXED);
+}
 
 static void reset_channel_sync(void) {
   nw_scan_reset(&channel_sync);

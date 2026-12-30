@@ -282,7 +282,8 @@ def build_ath12k(module, out_dir, target):
     keep = {
         '_nw_wifi_start', '_nw_wifi_step', '_nw_wifi_stop', '_nw_wifi_stats', '_nw_wifi_set_events',
         '_nw_wifi_scan', '_nw_wifi_menu_scan', '_nw_wifi_menu_scan_channels', '_nw_wifi_menu_scan_share',
-        '_nw_wifi_scan_narrow_set', '_nw_wifi_scan_narrow_get', '_nw_wifi_scan_narrow_stats_get', '_nw_wifi_bss_count', '_nw_wifi_bss_get', '_nw_wifi_connect', '_nw_wifi_disconnect',
+        '_nw_wifi_scan_narrow_set', '_nw_wifi_scan_narrow_get', '_nw_wifi_scan_narrow_stats_get',
+        '_nw_wifi_country_hold_set', '_nw_wifi_country_hold_get', '_nw_wifi_country_stats_get', '_nw_wifi_bss_count', '_nw_wifi_bss_get', '_nw_wifi_connect', '_nw_wifi_disconnect',
         '_nw_wifi_tx', '_nw_wifi_status_get', '_nw_wifi_where', '_nw_wifi_power', '_nw_wifi_disconnect_pending',
         '_nw_wifi_tx_packet', '_nw_wifi_link_state', '_nw_wifi_tx_reasons', '_nw_wifi_buffer_stats_get',
         '_nw_wifi_buffer_pool_configure', '_nw_wifi_buffer_pool_trim',

@@ -347,7 +347,9 @@ int main(void) {
   begin(NW_CONTROL_SCAN); assert(exchange() == NW_CONTROL_OK && !rdev->scan_req->req.ssids); /* no list at all */
   unsigned refused = refusals; assert(run_scan(5180) == NW_CONTROL_BUSY && refusals == refused); end_scan(dev, 2, 0);
   scan_result = -EIO; assert(run_scan(5180) == NW_CONTROL_DRIVER_FAILED && !rdev->scan_req);
-  assert(refusals == refused + 1 && refusal == -EIO); scan_result = 0;
+  assert(refusals == refused + 1 && refusal == -EIO);
+  scan_result = -EBUSY; assert(run_scan(5180) == NW_CONTROL_BUSY && !rdev->scan_req); /* ath12k itself is busy: no scan will end */
+  assert(refusals == refused + 2 && refusal == -EBUSY); scan_result = 0;
   puts("PASS passive and empty scans reach the driver; a refused scan is reported, a busy one is not");
   begin(NW_CONTROL_SET_PORT); nw_control_reply_state(&request, previous, 0);
   nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1); assert(exchange() == NW_CONTROL_STALE && ports == 1);

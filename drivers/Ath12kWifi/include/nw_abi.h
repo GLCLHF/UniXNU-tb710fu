@@ -108,7 +108,7 @@ int nw_wifi_scan_narrow_get(void);
 void nw_wifi_scan_narrow_stats_get(struct nw_scan_narrow_stats *out);
 void nw_wifi_country_hold_set(int enabled);
 int nw_wifi_country_hold_get(void);
-void nw_wifi_country_stats_get(uint32_t *sent, uint32_t *held);
+void nw_wifi_country_stats_get(uint32_t *sent, uint32_t *done, uint32_t *held);
 int nw_wifi_bss_count(void);
 int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on success */
 int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen);   /* pass NULL: open network */
