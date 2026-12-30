@@ -57,6 +57,18 @@ static void send_packet(struct nw_control_builder *b)
 {
   assert(send(kernel_fd, b->bytes, b->length, 0) == (ssize_t)b->length);
 }
+/* The kernel recognises the answer to a menu scan by the name it sent. */
+static int menu_scan; static unsigned menu_scans;
+static const u8 marker[32] = "\0nw-scan-narrow/1\0\xffunixnu\x01\0\0\0\0\0\0";
+static int carries_marker(const struct nw_control_view *request)
+{
+  size_t length, bytes; const u8 *names = nw_control_get(request, NW_CONTROL_ATTR_SCAN_SSIDS, &length);
+  nw_control_get(request, NW_CONTROL_ATTR_SCAN_FREQUENCIES, &bytes);
+  assert(names && length % 33 == 0 && bytes == 0);
+  for (size_t i = 0; i < length; i += 33)
+    if (names[i] == 32 && !os_memcmp(names + i + 1, marker, 32)) { assert(length == 33); return 1; }
+  return 0;
+}
 static void event_begin(struct nw_control_builder *b, void *bytes, size_t size, unsigned operation)
 {
   assert(!nw_control_begin(b, bytes, size, NW_CONTROL_EVENT, operation, 0, session, generation, NW_CONTROL_OK));
@@ -219,7 +231,14 @@ static void *kernel(void *unused)
       }
       break;
     }
-    case NW_CONTROL_SCAN: assert(!boot_radio_off); break;
+    case NW_CONTROL_SCAN:
+      assert(!boot_radio_off);
+      if (menu_scan) {
+        /* 1: returned unchanged. 2: refused. 3: a plain request leaves no trace of it. */
+        assert(carries_marker(&request) == (++menu_scans != 3));
+        if (menu_scans == 2) nw_control_reply_state(&reply, generation, NW_CONTROL_BUSY);
+      }
+      break;
     case NW_CONTROL_GET_BSS: {
       uint32_t index; assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, &index));
       if (index) { nw_control_reply_state(&reply, generation, NW_CONTROL_NOT_FOUND); break; }
@@ -271,6 +290,11 @@ static void *kernel(void *unused)
     case NW_CONTROL_INFO:
       /* Automatic selection has no explicit Settings join. */
       if (autoselect) break;
+      if (menu_scan) {
+        event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SCAN_REQUEST);
+        assert(!nw_control_put(&b, NW_CONTROL_ATTR_SSID, marker, sizeof(marker)));
+        send_packet(&b); break;
+      }
       generation++;
       event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_JOIN_REQUEST);
       assert(!nw_control_put(&b, NW_CONTROL_ATTR_SSID, ssid, sizeof(ssid) - 1));
@@ -282,6 +306,16 @@ static void *kernel(void *unused)
       }
       send_packet(&b); break;
     case NW_CONTROL_SCAN:
+      if (menu_scan) {
+        if (menu_scans == 2) {
+          event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SCAN_REQUEST); send_packet(&b); break;
+        }
+        event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SCAN_DONE); send_packet(&b);
+        if (menu_scans == 3) { __atomic_store_n(&finished, 1, __ATOMIC_RELEASE); break; }
+        event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SCAN_REQUEST);
+        assert(!nw_control_put(&b, NW_CONTROL_ATTR_SSID, marker, sizeof(marker)));
+        send_packet(&b); break;
+      }
       {
         size_t bytes; const u8 *frequencies = nw_control_get(&request, NW_CONTROL_ATTR_SCAN_FREQUENCIES, &bytes);
         /* A Settings join pins the frequency the kernel chose; the profile
@@ -396,6 +430,7 @@ static void check(void *unused, void *unused2)
 {
   (void)unused; (void)unused2;
   if ((open_network && supplicant->wpa_state == WPA_COMPLETED) || __atomic_load_n(&finished, __ATOMIC_ACQUIRE)) {
+    if (menu_scan) { assert(menu_scans == 3 && !authorized); passed = 1; eloop_terminate(); return; }
     if (wrong_password) {
       assert(supplicant->wpa_state != WPA_COMPLETED && wrong_key_reports == 1 && m2_seen == 1);
       assert(!ptk_installs && !gtk_installs && !m4_seen && !authorized);
@@ -438,6 +473,7 @@ int main(int argc, char **argv)
   assert(argc == 3); open_network = !strcmp(argv[2], "open"); wrong_password = !strcmp(argv[2], "wrong");
   if (!strcmp(argv[2], "mixed")) { rsn[7] = 2; gtk_len = 32; }
   boot_radio_on = !strcmp(argv[2], "boot-radio-on");
+  menu_scan = !strcmp(argv[2], "menu-scan");
   boot_radio_off = !strcmp(argv[2], "boot-radio-off");
   int power_event_autoselect = !strcmp(argv[2], "autoselect");
   autoselect = power_event_autoselect || boot_radio_on || boot_radio_off;
@@ -467,7 +503,8 @@ int main(int argc, char **argv)
   assert(send(wake_fd, "x", 1, 0) == 1);
   pthread_join(thread, NULL); close(kernel_fd); close(wake_fd);
   assert(passed);
-  if (wrong_password) puts("supplicant: actual wrong passphrase produces an invalid M2 MIC; AP rejection reaches upstream WRONG_KEY decision and native failure report; no keys installed or port authorized passed");
+  if (menu_scan) puts("supplicant: menu scan name returns unchanged and alone, and is absent from the next plain request passed");
+  else if (wrong_password) puts("supplicant: actual wrong passphrase produces an invalid M2 MIC; AP rejection reaches upstream WRONG_KEY decision and native failure report; no keys installed or port authorized passed");
   else if (boot_radio_off) puts("supplicant: queued radio-off takes precedence over startup INFO, with no profile or scan passed");
   else if (boot_radio_on) puts("supplicant: startup INFO with radio on and no power event selects the preferred network and completes the four-way handshake passed");
   else if (power_event_autoselect) puts("supplicant: radio-on event selects the system preferred network and completes the four-way handshake passed");
