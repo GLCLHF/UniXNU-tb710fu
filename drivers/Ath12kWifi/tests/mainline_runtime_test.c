@@ -455,7 +455,10 @@ static uint64_t supplicant_attach(void) {
 }
 /* Only a supplicant known to be stopped may be handed a limited scan. */
 static void supplicant_ownership(void) {
+  assert(!nw_wifi_scan_narrow_get() && !bss_spare);                /* off by default, nothing allocated */
   uint64_t session = supplicant_attach();
+  authenticated(session); radio_cycle(); assert(!narrows() && !bss_spare);
+  supplicant.stopped = supplicant.profile = 0; nw_wifi_scan_narrow_set(1); nw_mainline_run(); assert(bss_spare);
   clear_connection(NW_STA_IDLE); assert(!narrows());                /* boot: its autoselect scan may be pending */
   radio_cycle(); assert(!narrows());                               /* radio-on without a profile autoselects */
   assert(!nw_wifi_connect((const u8 *)"home", 4, NULL, NULL, 0) && !narrows());
@@ -486,7 +489,7 @@ static void limited_menu_scan(struct net_device *dev) {
   struct nw_wifi_events callbacks = {.scan_done = scan_completed}; nw_wifi_set_events(&callbacks);
   struct nw_scan_want want = { .requested = 1, .channels = 1, .names = 1, .mhz = {5785}, .name = {{7, "moshare"}} };
   nw_wifi_power(0); nw_mainline_run(); nw_wifi_power(1); nw_mainline_run(); memzero_explicit(&ui, sizeof(ui));
-  assert(narrow_idle() && nw_wifi_scan_narrow_get() == 1);
+  assert(narrow_idle());
   /* A full scan holds both networks. */
   assert(!nw_wifi_menu_scan(NULL, 0) && !ui.ssid_length); memzero_explicit(&ui, sizeof(ui)); scan_begin(NULL, 2, true, jiffies);
   hear(wiphy, 5180, 1, "other"); hear(wiphy, 5785, 2, "moshare"); event(NW_CONTROL_SCAN_DONE, 0, &done); assert(bss_count == 2);
@@ -503,15 +506,19 @@ static void limited_menu_scan(struct net_device *dev) {
   advance(31000); before = scan_completions; assert(!nw_wifi_menu_scan_channels(NULL, 0, &want)); u64 deadline = scan_deadline;
   begin_limited(); advance(300); hear(wiphy, 5785, 3, ""); event(NW_CONTROL_SCAN_DONE, 0, &done);
   assert(scan_completions == before && scan_waiting && scan_deadline == deadline && ui.operation == NW_CONTROL_SCAN_REQUEST && !ui.ssid_length);
-  assert(bss_count == 2 && age_of(3) < 1000 && age_of(1) >= 122000);
+  assert(bss_count == 1 && age_of(3) < 1000); /* the unvisited network is older than 120 s */
   memzero_explicit(&ui, sizeof(ui)); scan_begin(NULL, 2, true, jiffies); advance(400);
   event(NW_CONTROL_SCAN_DONE, 0, &done); assert(scan_completions == before + 1 && !scan_waiting && !narrow.full_owed && bss_count == 1);
+  /* In the same wake macOS now gets full scans; after the next one a limited scan again. */
+  assert(narrow.full_ms == 400 && !nw_wifi_menu_scan_channels(NULL, 0, &want) && !ui.ssid_length); memzero_explicit(&ui, sizeof(ui)); scan_waiting = false;
+  radio_cycle(); narrow.full_ms = 10760; narrow.full_channels = 40;
   /* Too late for a follow-up: the next request is full. An abort owes one as well. */
   for (int status_code = 0; status_code < 2; status_code++) {
     before = scan_completions; assert(!nw_wifi_menu_scan_channels(NULL, 0, &want)); begin_limited(); advance(2000);
     event(NW_CONTROL_SCAN_DONE, status_code, &done); assert(scan_completions == before + 1 && !scan_waiting);
     assert(!nw_wifi_menu_scan_channels(NULL, 0, &want) && !ui.ssid_length); memzero_explicit(&ui, sizeof(ui));
     scan_begin(NULL, 2, true, jiffies); event(NW_CONTROL_SCAN_DONE, 0, &done); assert(!narrow.full_owed);
+    radio_cycle();
   }
   /* Stale marker after the deadline, a join, a disconnect and the switch. */
   assert(!nw_wifi_menu_scan_channels(NULL, 0, &want)); u8 stale[32]; memcpy(stale, ui.ssid, 32);
@@ -524,7 +531,7 @@ static void limited_menu_scan(struct net_device *dev) {
   scan_begin(NULL, 2, true, jiffies); event(NW_CONTROL_SCAN_DONE, 0, &done); nw_wifi_scan_narrow_set(1);
   struct nw_scan_narrow_stats s; nw_wifi_scan_narrow_stats_get(&s); assert(s.requested == 1 && s.scanned == 2 && s.missed == 3 && !s.owed);
   /* Connected: exactly the unlimited request of before. */
-  status.state = NW_STA_UP; menu_scan_after = 0; advance(MENU_SCAN_INTERVAL_MS);
+  status.state = NW_STA_UP; menu_scan_after = 0; advance(MENU_SCAN_INTERVAL_MS); nw_mainline_run();
   assert(!nw_wifi_menu_scan_channels(NULL, 0, &want) && !ui.ssid_length && !narrow.armed);
   memzero_explicit(&ui, sizeof(ui)); scan_begin(NULL, 2, true, jiffies); event(NW_CONTROL_SCAN_DONE, 0, &done);
   assert(status.state == NW_STA_UP); clear_connection(NW_STA_IDLE); menu_scan_after = 0;

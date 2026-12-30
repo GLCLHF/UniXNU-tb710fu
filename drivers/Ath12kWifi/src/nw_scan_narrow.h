@@ -10,8 +10,9 @@
 #define NW_SCAN_MARKER "\0nw-scan-narrow/1\0\xffunixnu"
 enum { NW_SCAN_MARKER_BYTES = 32, NW_SCAN_MARKER_PREFIX = 24 };
 _Static_assert(sizeof(NW_SCAN_MARKER) >= NW_SCAN_MARKER_PREFIX, "scan marker prefix");
-/* A full sweep takes 10.8 s of the 12 s deadline. */
-enum { NW_SCAN_FOLLOW_UP_MS = 700 };
+/* A full scan must still fit behind a limited one. 10.8 s for 40 channels
+ * was measured on the board and holds until a full scan has been timed. */
+enum { NW_SCAN_DEADLINE_MS = 12000, NW_SCAN_MARGIN_MS = 200, NW_SCAN_FULL_MS = 10800, NW_SCAN_FULL_CHANNELS = 40 };
 enum nw_scan_verdict { NW_SCAN_FINISHED, NW_SCAN_FOLLOW_UP };
 
 struct nw_scan_narrow {
@@ -19,11 +20,25 @@ struct nw_scan_narrow {
   uint16_t on_air[NW_WIFI_MAX_CHANNELS];    /* channels of the running narrow scan */
   uint64_t sequence;
   uint32_t on_air_count, requested, scanned, narrow, full, missed;
+  uint32_t full_ms, full_channels;          /* the last timed full scan */
   int enabled;
   uint8_t armed, running, complete, widen, full_owed;
+  uint8_t missed_wake;                      /* no more limited scans until the radio goes off */
 };
 
 static inline void nw_scan_narrow_disarm(struct nw_scan_narrow *n) { n->armed = 0; }
+static inline void nw_scan_narrow_radio_off(struct nw_scan_narrow *n) { n->armed = n->running = n->missed_wake = 0; }
+/* How late after the request a full scan can start and meet the deadline. */
+static inline uint32_t nw_scan_narrow_latest(const struct nw_scan_narrow *n) {
+  const uint32_t need = (n->full_ms ? n->full_ms : NW_SCAN_FULL_MS) + NW_SCAN_MARGIN_MS;
+  return need < NW_SCAN_DEADLINE_MS ? NW_SCAN_DEADLINE_MS - need : 0;
+}
+/* A named network may be missed, so its list must leave room for a full scan.
+ * Any network answers a list without names. */
+static inline int nw_scan_narrow_fits(const struct nw_scan_narrow *n, const struct nw_scan_want *want, uint64_t elapsed_ms) {
+  const uint32_t full = n->full_ms ? n->full_ms : NW_SCAN_FULL_MS, of = n->full_ms ? n->full_channels : NW_SCAN_FULL_CHANNELS;
+  return !want->names || elapsed_ms + (uint64_t)full * want->channels / of <= nw_scan_narrow_latest(n);
+}
 
 static inline int nw_scan_narrow_marker(const uint8_t *ssid, size_t length) {
   return ssid && length == NW_SCAN_MARKER_BYTES && !memcmp(ssid, NW_SCAN_MARKER, NW_SCAN_MARKER_PREFIX);
@@ -33,8 +48,9 @@ static inline int nw_scan_narrow_arm(struct nw_scan_narrow *n, const struct nw_s
                                      int idle, uint8_t marker[NW_SCAN_MARKER_BYTES]) {
   n->armed = 0;
   n->requested = want ? want->requested : 0;
-  if (!n->enabled || !idle || n->full_owed || !want || !want->channels ||
-      want->channels > NW_WIFI_MAX_CHANNELS || want->names > NW_SCAN_NAMES_MAX) return 0;
+  if (!n->enabled || !idle || n->full_owed || n->missed_wake || !want || !want->channels ||
+      want->channels > NW_WIFI_MAX_CHANNELS || want->names > NW_SCAN_NAMES_MAX ||
+      !nw_scan_narrow_fits(n, want, 0)) return 0;
   n->want = *want; n->widen = 0; n->armed = 1; n->sequence++;
   memcpy(marker, NW_SCAN_MARKER, NW_SCAN_MARKER_PREFIX);
   memcpy(marker + NW_SCAN_MARKER_PREFIX, &n->sequence, sizeof(n->sequence));
@@ -43,11 +59,11 @@ static inline int nw_scan_narrow_arm(struct nw_scan_narrow *n, const struct nw_s
 /* Consume a marker. An old one, or a changed situation, means a full scan:
  * out then has no channels, but still the names to probe for. */
 static inline int nw_scan_narrow_plan(struct nw_scan_narrow *n, const uint8_t *marker, int idle,
-                                      struct nw_scan_want *out) {
+                                      uint64_t elapsed_ms, struct nw_scan_want *out) {
   const int match = n->armed && !memcmp(marker + NW_SCAN_MARKER_PREFIX, &n->sequence, sizeof(n->sequence));
   *out = n->want;
   if (match) n->armed = 0;
-  if (match && n->enabled && idle && !n->widen) return 1;
+  if (match && n->enabled && idle && !n->widen && nw_scan_narrow_fits(n, &n->want, elapsed_ms)) return 1;
   out->channels = 0;
   return 0;
 }
@@ -91,14 +107,22 @@ static inline void nw_scan_narrow_share(struct nw_scan_narrow *n, const struct n
     if (!n->want.names || !nw_scan_narrow_wanted(n, want->name[i].bytes, want->name[i].length))
       n->want.name[n->want.names++] = want->name[i];
 }
-/* idle: the request still waits and nothing else has been queued. */
+/* idle: the request still waits and nothing else has been queued. took_ms is
+ * the length of the scan, 0 if it is not to be used as a measurement. */
 static inline enum nw_scan_verdict nw_scan_narrow_finish(struct nw_scan_narrow *n, int ok, int found,
-                                                         int idle, uint64_t elapsed_ms) {
+                                                         int idle, uint64_t elapsed_ms, uint32_t took_ms) {
   const int narrow = n->running;
   n->armed = n->running = 0; n->on_air_count = 0;
-  if (!narrow) { if (ok && n->complete) n->full_owed = 0; return NW_SCAN_FINISHED; }
+  if (!narrow) {
+    if (ok && n->complete) {
+      n->full_owed = 0;
+      if (took_ms && n->scanned) { n->full_ms = took_ms; n->full_channels = n->scanned; }
+    }
+    return NW_SCAN_FINISHED;
+  }
   if (ok && found && !n->widen) return NW_SCAN_FINISHED;
-  n->full_owed = 1; n->missed++;
-  return ok && idle && elapsed_ms <= NW_SCAN_FOLLOW_UP_MS ? NW_SCAN_FOLLOW_UP : NW_SCAN_FINISHED;
+  n->full_owed = 1;
+  if (!ok || !found) { n->missed++; n->missed_wake = 1; }
+  return ok && idle && elapsed_ms <= nw_scan_narrow_latest(n) ? NW_SCAN_FOLLOW_UP : NW_SCAN_FINISHED;
 }
 #endif

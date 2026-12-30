@@ -7,8 +7,9 @@
 
 #include "nw_abi.h"
 
-/* 1: menu scans of an idle station visit the channels macOS asked for.
- * 0: every scan visits all channels. Takes effect with the next scan. */
+/* 0 (default): every scan visits all channels. 1: menu scans visit the
+ * channels macOS asked for while the supplicant is stopped, as after wake.
+ * Takes effect with the next scan. */
 static int tb710fu_wifi_scan_narrow_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)arg1;

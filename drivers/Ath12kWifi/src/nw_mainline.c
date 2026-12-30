@@ -32,10 +32,12 @@ static u64 scan_deadline;
 static u64 menu_tx_until, menu_hold_until;
 static u64 menu_scan_after;
 static bool scan_waiting;
-#define SCAN_DEADLINE_MS 12000u
-static int narrow_enabled = 1; /* kern.tb710fu_wifi_scan_narrow */
+#define SCAN_DEADLINE_MS ((u64)NW_SCAN_DEADLINE_MS)
+#define CARRY_MAX_AGE_MS 120000u
+static int narrow_enabled; /* kern.tb710fu_wifi_scan_narrow */
 static struct nw_scan_narrow narrow;
-static struct nw_bss_info *bss_spare; /* second buffer, to merge an older snapshot */
+static struct nw_bss_info *bss_spare; /* to merge an older snapshot; allocated on first use */
+static bool spare_tried, sleep_tracked;
 static struct { u8 length, ssid[32]; } scan_ssid; /* what a full follow-up asks for */
 static unsigned long narrow_start;
 /* Control sessions, 0 for none. A stopped supplicant starts no scan of its
@@ -91,11 +93,19 @@ static bool hint_channel_valid(u32 frequency) {
     if (status.channel_mhz[i] == frequency) return true;
   return false;
 }
+/* Worker only. Nothing to do while the switch is off. */
 static void note_sleep(void) {
+  if (!nw_wifi_scan_narrow_get()) { sleep_tracked = false; return; }
+  if (!spare_tried) {
+    struct nw_bss_info *spare = kcalloc(UI_BSS_MAX, sizeof(*spare), GFP_KERNEL);
+    spare_tried = true; /* without it every scan stays full */
+    lx_shared_spin_lock(&boundary_lock); bss_spare = spare; lx_shared_spin_unlock(&boundary_lock);
+  }
   const u64 awake = lx_now_ns() / 1000000ULL, total = lx_boottime_ns() / 1000000ULL;
   const u64 lead = total > awake ? total - awake : 0;
   lx_shared_spin_lock(&boundary_lock);
-  if (lead > clock_lead_ms + 100) {
+  if (!sleep_tracked) { sleep_tracked = true; slept_ms = 0; slept_at = jiffies; }
+  else if (lead > clock_lead_ms + 100) {
     if (time_after(jiffies, slept_at + 30 * HZ)) slept_ms = 0;
     slept_ms += lead - clock_lead_ms; slept_at = jiffies;
   }
@@ -110,12 +120,17 @@ static bool narrow_idle(void) {
   return supplicant_stopped() && status.state < NW_STA_AUTH && status.state != NW_STA_OFF && !join_waiting && !radio.transition &&
     !radio.pending && (!ui.operation || ui.operation == NW_CONTROL_SCAN_REQUEST);
 }
+static u64 request_elapsed(void) {
+  const u64 now = lx_now_ms(), left = scan_deadline > now ? scan_deadline - now : 0;
+  return left < SCAN_DEADLINE_MS ? SCAN_DEADLINE_MS - left : 0;
+}
 /* A limited scan says nothing about the other channels. Append what the last
- * snapshot held for them, with its real age, behind the current entries. */
+ * snapshot held for them, with its real age, behind the current entries.
+ * The menu shows such a network for a bounded time only. */
 static void carry_unvisited(const struct nw_bss_info *old, unsigned old_count, u64 now) {
   for (unsigned i = 0; i < old_count && bss_count < UI_BSS_MAX; i++) {
     unsigned j = 0;
-    if (nw_scan_narrow_visited(&narrow, old[i].freq_mhz)) continue;
+    if (nw_scan_narrow_visited(&narrow, old[i].freq_mhz) || bss_age_ms(&old[i], now) > CARRY_MAX_AGE_MS) continue;
     while (j < bss_count && !(ether_addr_equal(bsses[j].bssid, old[i].bssid) && bsses[j].ssid_len == old[i].ssid_len &&
                               !memcmp(bsses[j].ssid, old[i].ssid, old[i].ssid_len))) j++;
     if (j < bss_count) continue;
@@ -181,7 +196,7 @@ static bool scan_snapshot(struct net_device *dev) {
 static int scan_plan(const u8 *marker, struct nw_scan_want *want) {
   lx_shared_spin_lock(&boundary_lock);
   narrow.enabled = nw_wifi_scan_narrow_get();
-  int result = nw_scan_narrow_plan(&narrow, marker, scan_waiting && narrow_idle(), want);
+  int result = nw_scan_narrow_plan(&narrow, marker, scan_waiting && narrow_idle(), request_elapsed(), want);
   lx_shared_spin_unlock(&boundary_lock); return result;
 }
 static void scan_begin(const u16 *mhz, unsigned count, bool complete, unsigned long start) {
@@ -265,9 +280,9 @@ static void event(unsigned operation, int result, const struct nw_control_view *
     if (!result && dev) { found = scan_snapshot(dev); nw_wifi_stats.scans++; }
     lx_log(6, "wifi: scan done gen=%llu status=%d", (unsigned long long)view->header.generation, result);
     lx_shared_spin_lock(&boundary_lock);
-    const u64 left = scan_deadline > lx_now_ms() ? scan_deadline - lx_now_ms() : 0;
+    const u32 took = status.state < NW_STA_AUTH ? jiffies_to_msecs(jiffies - narrow_start) : 0;
     if (nw_scan_narrow_finish(&narrow, !result, found, scan_waiting && !ui.operation && narrow_idle(),
-                              SCAN_DEADLINE_MS - min_t(u64, left, SCAN_DEADLINE_MS)) == NW_SCAN_FOLLOW_UP) {
+                              request_elapsed(), took) == NW_SCAN_FOLLOW_UP) {
       /* Same request, same deadline: the caller hears only the full scan. */
       memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_SCAN_REQUEST;
       ui.ssid_length = scan_ssid.length; memcpy(ui.ssid, scan_ssid.ssid, scan_ssid.length);
@@ -371,8 +386,7 @@ int nw_mainline_init(void) {
   bsses = kcalloc(UI_BSS_MAX, sizeof(*bsses), GFP_KERNEL);
   if (!bsses) return -ENOMEM;
   memset(&supplicant, 0, sizeof(supplicant)); memset(&narrow, 0, sizeof(narrow)); memset(&scan_ssid, 0, sizeof(scan_ssid));
-  slept_ms = clock_lead_ms = 0; slept_at = jiffies; note_sleep(); slept_ms = 0;
-  bss_spare = kcalloc(UI_BSS_MAX, sizeof(*bss_spare), GFP_KERNEL); /* without it every scan is full */
+  slept_ms = clock_lead_ms = 0; spare_tried = sleep_tracked = false;
   const struct nw_cfg80211_observer callbacks = { .ready = ready, .event = event, .channels = update_channels, .attempt = note_attempt,
     .scan_plan = scan_plan, .scan_begin = scan_begin };
   nw_cfg80211_observe(&callbacks);
@@ -425,7 +439,7 @@ void nw_wifi_menu_scan_share(const struct nw_scan_want *want) {
 void nw_wifi_scan_narrow_set(int enabled) { __atomic_store_n(&narrow_enabled, enabled != 0, __ATOMIC_RELEASE); }
 int nw_wifi_scan_narrow_get(void) { return __atomic_load_n(&narrow_enabled, __ATOMIC_ACQUIRE); }
 void nw_wifi_scan_narrow_stats_get(struct nw_scan_narrow_stats *out) {
-  *out = (struct nw_scan_narrow_stats){ narrow.requested, narrow.scanned, narrow.narrow, narrow.full, narrow.missed, narrow.full_owed };
+  *out = (struct nw_scan_narrow_stats){ narrow.requested, narrow.scanned, narrow.narrow, narrow.full, narrow.missed, narrow.full_owed || narrow.missed_wake };
 }
 int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char *password, size_t password_length) {
   if (!ssid || !length || length > 32 || password_length > 64 ||
@@ -623,7 +637,7 @@ void nw_mainline_run(void) {
             !nw_control_put_u32(&b, NW_CONTROL_ATTR_OPERSTATE, power_enabled) && !nw_cfg80211_event_send(&b);
         lx_shared_spin_lock(&boundary_lock);
         if (radio.revision == power_revision) {
-          if (!power_enabled) supplicant.stopped = sent ? nw_cfg80211_owner() : 0;
+          if (!power_enabled) { supplicant.stopped = sent ? nw_cfg80211_owner() : 0; nw_scan_narrow_radio_off(&narrow); }
           else if (supplicant.profile != nw_cfg80211_owner()) supplicant.stopped = 0;
         }
         lx_shared_spin_unlock(&boundary_lock);

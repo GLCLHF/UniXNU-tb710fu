@@ -633,7 +633,7 @@ int copy_association(const apple80211req &rq, assoc_parameters &out) {
 bool copy_scan_want(const apple80211req &rq, bool multiple, nw_scan_want &want) {
   const uint32_t bytes = multiple ? kScanMultipleBytes : kScanSingleBytes;
   memset(&want, 0, sizeof want);
-  if (rq.req_len != bytes) return false;
+  if (!nw_wifi_scan_narrow_get() || rq.req_len != bytes) return false;
   uint8_t *raw = static_cast<uint8_t *>(IOMallocData(bytes));
   if (!raw) return false;
   const bool parsed = !copy_in(rq, raw, bytes) && tb710fu_scan_parse(raw, bytes, multiple, &want);
