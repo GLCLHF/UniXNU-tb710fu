@@ -80,6 +80,11 @@ int tb710fu_sleep_deep_set(int mode);
 int tb710fu_sleep_wake_s_get(void);
 int tb710fu_sleep_wake_s_set(int seconds);
 
+/* 1: external power arriving in sleep mode 0 wakes the tablet dark for at most 90 s. Setter returns an errno. */
+int tb710fu_wake_on_charger_get(void);
+int tb710fu_wake_on_charger_set(int enabled);
+int tb710fu_charger_wake_text(char *out, size_t size);
+
 /* Display during system sleep: 0 untouched, 1 panel off, 2 panel off and DPU fetch stopped. */
 int tb710fu_sleep_display_get(void);
 void tb710fu_sleep_display_set(int mode);

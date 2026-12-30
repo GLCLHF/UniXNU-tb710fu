@@ -55,7 +55,10 @@ extern "C" void tb710fu_gop_sleep_resume(void) __attribute__((weak_import));
 extern "C" volatile uint32_t armcpu_sleep_deep[ARMCPU_SLEEP_DEEP_SLOTS];
 extern "C" unsigned int tb710fu_wake_ready;
 extern "C" unsigned int tb710fu_clamshell_hold;
+extern "C" int tb710fu_battery_external(void) __attribute__((weak_import));
 extern "C" void tb710fu_battery_power_mark(int wake, const char *reason) __attribute__((weak_import));
+// Set while a charger, not the user, has woken the tablet: the backlight then refuses to turn on.
+extern "C" volatile uint32_t tb710fu_panel_hold = 0u;
 #include <IOKit/IOLocks.h>
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void) __attribute__((weak_import));
 extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t address, uint32_t mask, uint32_t value) __attribute__((weak_import));
@@ -1934,6 +1937,7 @@ void touch_loop(void)
                             dtwHaveFirst = false;
                             waitForLift = true;
                             const uint32_t wakes = __atomic_add_fetch(&gDtwWakes, 1u, __ATOMIC_RELAXED);
+                            __atomic_store_n(&tb710fu_panel_hold, 0u, __ATOMIC_RELEASE);
                             (void)tb710fu_backlight_power(true);
                             if (IOPMrootDomain *root = ::IOService::getPMRootDomain()) {
                                 root->requestUserActive(gKeysDevice, "DoubleTap");
@@ -2404,11 +2408,88 @@ uint32_t gWakeByCover;
 bool gStandbyCoverClosed;
 uint32_t gStandbyCoverOpenCnt;
 
+// kern.tb710fu_wake_on_charger. At 0 the Type-C block is never read.
+volatile int32_t gChargerWakeOn;
+Tb710fuChargerWake gChargerWake;    // sleep wait only
+Tb710fuChargerTrust gChargerTrust;  // key thread only
+Tb710fuChargerHold gChargerHold;
+int32_t gTypecApid = -1;            // -2: this arbiter does not list the block
+int32_t gTypecPower = -1;           // last reading while awake
+uint32_t gChargerReady;             // the bit is trusted and the hold can be bounded
+uint32_t gWakeByCharger;
+uint32_t gChargerDark;              // a charger wake that has not become a full wake
+bool gCapabilityNotices;
+thread_call_t gChargerHoldCall;
+uint64_t gChargerAssertion;         // IOPMDriverAssertionID, 0 for none
+uint32_t gChargerHolds, gChargerHoldMs, gChargerHoldEnd;
+
+int readTypecPower()
+{
+    uint8_t misc = 0;
+    if (gTypecApid < 0 || tb710fu_spmi_read8(&gSpmi, gTypecApid, Tb710fuTypec::kMiscStatus, &misc) != 0) return -1;
+    return Tb710fuTypec::power(misc);
+}
+
+// Creating and releasing an assertion only queues an event for the root domain.
+void endChargerHold(Tb710fuChargerHold::End end)
+{
+    const uint64_t id = __atomic_exchange_n(&gChargerAssertion, 0ull, __ATOMIC_ACQ_REL);
+    if (!id) return;
+    if (auto *root = ::IOService::getPMRootDomain()) (void)root->releasePMAssertion(id);
+    const uint32_t ms = (uint32_t)((now_ns() - gChargerHold.startNs) / 1000000ull);
+    __atomic_store_n(&gChargerHoldMs, ms, __ATOMIC_RELAXED);
+    __atomic_store_n(&gChargerHoldEnd, (uint32_t)end, __ATOMIC_RELAXED);
+    TB710FU_LOG("charger: hold ended (%s) after %u ms\n", Tb710fuChargerHold::name(end), ms);
+}
+
+// The key thread ends the hold; this bounds it if that thread is stuck.
+void chargerHoldExpired(thread_call_param_t, thread_call_param_t)
+{
+    endChargerHold(Tb710fuChargerHold::Timeout);
+}
+
+void beginChargerHold(::IOPMrootDomain *root, ::IOService *owner)
+{
+    if (!root || !gChargerHoldCall || __atomic_load_n(&gChargerAssertion, __ATOMIC_ACQUIRE)) return;
+    gChargerHold.begin(now_ns());
+    uint64_t deadline = 0;
+    clock_interval_to_deadline((uint32_t)(Tb710fuChargerHold::kHoldNs / 1000000000ull) + 2u, NSEC_PER_SEC, &deadline);
+    (void)thread_call_enter_delayed(gChargerHoldCall, deadline);
+    const uint64_t id = root->createPMAssertion(kIOPMDriverAssertionCPUBit, kIOPMDriverAssertionLevelOn,
+                                                owner, "TB710FU charger attach");
+    __atomic_store_n(&gChargerAssertion, id, __ATOMIC_RELEASE);
+    if (id) __atomic_add_fetch(&gChargerHolds, 1u, __ATOMIC_RELAXED);
+}
+
+// Key thread, once a second while the switch is on.
+void checkCharger(uint64_t now)
+{
+    if (!gChargerHoldCall)
+        gChargerHoldCall = thread_call_allocate_with_options(chargerHoldExpired, nullptr, THREAD_CALL_PRIORITY_KERNEL,
+                                                            THREAD_CALL_OPTIONS_ONCE);
+    if (gTypecApid == -1) {
+        int apid = -1;
+        gTypecApid = tb710fu_spmi_find_apid(&gSpmi, Tb710fuTypec::kPpid, &apid) == 0 ? apid : -2;
+        TB710FU_LOG("charger: PM8550B Type-C apid=%d\n", gTypecApid);
+    }
+    const int power = readTypecPower();
+    __atomic_store_n(&gTypecPower, power, __ATOMIC_RELEASE);
+    gChargerTrust.step(power, tb710fu_battery_external ? tb710fu_battery_external() : -1, now);
+    __atomic_store_n(&gChargerReady, gChargerTrust.trusted && gChargerHoldCall && gCapabilityNotices ? 1u : 0u,
+                     __ATOMIC_RELEASE);
+}
+
 void prepareStandby()
 {
     gWakeFilter = {};
     __atomic_store_n(&gWakeByPower, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gWakeByCover, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWakeByCharger, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gChargerDark, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb710fu_panel_hold, 0u, __ATOMIC_RELEASE);
+    gChargerWake.begin(__atomic_load_n(&gChargerWakeOn, __ATOMIC_ACQUIRE) != 0 &&
+                       __atomic_load_n(&gChargerReady, __ATOMIC_ACQUIRE) != 0u,
+                       __atomic_load_n(&gTypecPower, __ATOMIC_ACQUIRE));
     gStandbyCoverOpenCnt = 0u;
     gStandbyCoverClosed = (gCoverPin.va != 0u) &&
                           ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
@@ -2538,13 +2619,24 @@ int checkStandbyPower(uint32_t intid)
     }
     uint8_t value = 0;
     const int rc = tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, TB710FU_PON_RT_STS, &value);
-    if (!gWakeFilter.sample(rc == 0, (value & TB710FU_PON_GEN3_KPDPWR) != 0)) return 0;
-    __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
+    if (gWakeFilter.sample(rc == 0, (value & TB710FU_PON_GEN3_KPDPWR) != 0)) {
+        __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
+        return 1;
+    }
+    if (!gChargerWake.enabled) return 0;
+    uint64_t hz = 0, ticks = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0\n\tisb\n\tmrs %1, cntvct_el0" : "=r"(hz), "=r"(ticks));
+    if (!gChargerWake.sample(readTypecPower(), ticks, hz)) return 0;
+    __atomic_store_n(&gWakeByCharger, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gChargerDark, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&tb710fu_panel_hold, 1u, __ATOMIC_RELEASE);
     return 1;
 }
 
 void restoreStandby()
 {
+    // The next sleep may start before the key thread has read the port again.
+    if (gChargerWake.enabled) __atomic_store_n(&gTypecPower, gChargerWake.plugged, __ATOMIC_RELEASE);
     __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
     // Consumed by the normal poller before it can submit another HID report.
     __atomic_store_n(&gKeyResume, 1u, __ATOMIC_RELEASE);
@@ -2613,8 +2705,23 @@ IOReturn standbyCapability(void *, void *, natural_t message, ::IOService *, voi
         size < sizeof(IOPMSystemCapabilityChangeParameters)) return kIOReturnSuccess;
     const auto *change = static_cast<const IOPMSystemCapabilityChangeParameters *>(argument);
     if (!(change->changeFlags & kIOPMSystemCapabilityWillChange)) return kIOReturnSuccess;
-    if ((change->fromCapabilities & kIOPMSystemCapabilityCPU) && !(change->toCapabilities & kIOPMSystemCapabilityCPU) &&
-        tb710fu_battery_power_mark) tb710fu_battery_power_mark(0, "sleep");
+    if ((change->fromCapabilities & kIOPMSystemCapabilityCPU) && !(change->toCapabilities & kIOPMSystemCapabilityCPU)) {
+        endChargerHold(Tb710fuChargerHold::Slept);
+        // General clients get no WillSleep when a dark wake goes back to sleep, so repeat standbyNotice's part.
+        if (__atomic_load_n(&gChargerDark, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+            if (tb710fu_cpufreq_sleep_quiesce) tb710fu_cpufreq_sleep_quiesce();
+            (void)tb710fu_backlight_power(false);
+            if (tb710fu_gop_sleep_suspend && tb710fu_backlight_is_off()) tb710fu_gop_sleep_suspend();
+            if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
+            readRpmhStats(gRpmhBefore);
+        }
+        if (tb710fu_battery_power_mark) tb710fu_battery_power_mark(0, "sleep");
+        return kIOReturnSuccess;
+    }
+    if (!(change->fromCapabilities & kIOPMSystemCapabilityGraphics) &&
+        (change->toCapabilities & kIOPMSystemCapabilityGraphics) &&
+        __atomic_exchange_n(&gChargerDark, 0u, __ATOMIC_ACQ_REL)) endChargerHold(Tb710fuChargerHold::UserWake);
     if ((change->fromCapabilities & kIOPMSystemCapabilityCPU) ||
         !(change->toCapabilities & kIOPMSystemCapabilityCPU)) return kIOReturnSuccess;
     const auto &st = armcpu_sleep_stats;
@@ -2629,6 +2736,7 @@ IOReturn standbyCapability(void *, void *, natural_t message, ::IOService *, voi
     const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE) != 0u;
     const char *reason = cover ? "hall-cover"
         : __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE) ? "power-key"
+        : __atomic_load_n(&gWakeByCharger, __ATOMIC_ACQUIRE) ? "charger"
         : st.last_reason == ArmcpuWakeTimer ||
           (st.last_reason == ArmcpuWakePowerdown && st.last_intid == ARMCPU_SLEEP_SPURIOUS) ? "wake-timer"
         : st.last_reason == ArmcpuWakeStorm ? "irq-storm" : "unknown";
@@ -2636,8 +2744,12 @@ IOReturn standbyCapability(void *, void *, natural_t message, ::IOService *, voi
     // A lid still recorded as closed would refuse the full wake on battery.
     if (cover) publishCover(false);
     else if (__atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE)) releaseCoverForPowerKey();
-    if (auto *root = ::IOService::getPMRootDomain())
-        root->claimSystemWakeEvent(gKeysDevice ? gKeysDevice : root, 1u, reason);
+    if (auto *root = ::IOService::getPMRootDomain()) {
+        ::IOService *owner = gKeysDevice ? gKeysDevice : root;
+        if (__atomic_load_n(&gWakeByCharger, __ATOMIC_ACQUIRE) &&
+            !(change->toCapabilities & kIOPMSystemCapabilityGraphics)) beginChargerHold(root, owner);
+        root->claimSystemWakeEvent(owner, 1u, reason);
+    }
     if (tb710fu_battery_power_mark) tb710fu_battery_power_mark(1, reason);
     return kIOReturnSuccess;
 }
@@ -2647,6 +2759,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     auto *root = ::IOService::getPMRootDomain();
     const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE);
     const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE);
+    const bool charger = __atomic_load_n(&gWakeByCharger, __ATOMIC_ACQUIRE) != 0u;
     if (message == kIOMessageSystemWillSleep) {
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
         if (tb710fu_cpufreq_sleep_quiesce) tb710fu_cpufreq_sleep_quiesce();
@@ -2678,7 +2791,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
                     st.cpu_off_failures);
         const bool coverClosedNow = (gCoverPin.va != 0u) &&
                                     ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
-        if ((power || ((cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow)) && root) {
+        if (!charger && (power || ((cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow)) && root) {
             (void)tb710fu_backlight_power(true);
             root->requestUserActive(gKeysDevice, cover ? "HallCover" : "PowerButton");
         }
@@ -2730,7 +2843,8 @@ void registerStandby()
         TB710FU_LOG("standby unavailable (interest failed), retaining sleep-disabled\n");
         return;
     }
-    if (!registerPrioritySleepWakeInterest(standbyCapability, nullptr, nullptr))
+    gCapabilityNotices = registerPrioritySleepWakeInterest(standbyCapability, nullptr, nullptr) != nullptr;
+    if (!gCapabilityNotices)
         TB710FU_LOG("standby: wake reasons unavailable (priority interest failed)\n");
     if (!map_region(kRpmhStatsBase, kRpmhStatsBytes, gRpmhStats))
         TB710FU_LOG("standby: AOSS sleep statistics did not map\n");
@@ -2774,6 +2888,7 @@ void keys_loop(void)
     bool releasingWake = false;
     uint64_t holdUntilNs = 0;
     uint64_t coverCheckNs = 0;
+    uint64_t chargerCheckNs = 0;
 
     while (!gStop) {
         uint8_t pressed = 0u;
@@ -2795,7 +2910,8 @@ void keys_loop(void)
             wakePromoteReason = nullptr;
             prevStable = 0;
             pwrSwallowed = false;
-            releasingWake = true;
+            // Only the key press that woke the tablet is swallowed, not one that arrives with a charger.
+            releasingWake = __atomic_load_n(&gWakeByCharger, __ATOMIC_ACQUIRE) == 0u;
             tb710fu_key_filter_reset(&gKeyFilter);
             keys_submit(0);
             /* IOPMrootDomain resumes from SLEEP_STATE into DarkWake (0->9) and
@@ -2804,10 +2920,11 @@ void keys_loop(void)
              * immediately on a user wake (PON key or Hall cover) so one press wakes. */
             const bool power = __atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE) != 0u;
             const bool cover = __atomic_load_n(&gWakeByCover, __ATOMIC_ACQUIRE) != 0u;
+            const bool charger = __atomic_load_n(&gWakeByCharger, __ATOMIC_ACQUIRE) != 0u;
             const auto &st = armcpu_sleep_stats;
             const bool coverClosedNow = (gCoverPin.va != 0u) &&
                                         ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
-            if (power || ((cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow)) {
+            if (!charger && (power || ((cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow))) {
                 const char *reason = cover ? "HallCover" : "PowerButton";
                 TB710FU_LOG("standby: resume wake (%s, reason=%u) -> UserActive + backlight ON\n",
                             reason, st.last_reason);
@@ -2862,6 +2979,22 @@ void keys_loop(void)
             }
         }
 
+        const bool chargerOn = __atomic_load_n(&gChargerWakeOn, __ATOMIC_ACQUIRE) != 0;
+        if (chargerOn && now >= chargerCheckNs) {
+            chargerCheckNs = now + 1000000000ull;
+            checkCharger(now);
+        }
+        if (__atomic_load_n(&gChargerAssertion, __ATOMIC_ACQUIRE)) {
+            const auto end = gChargerHold.step(chargerOn, __atomic_load_n(&gTypecPower, __ATOMIC_ACQUIRE), now);
+            if (end != Tb710fuChargerHold::None) endChargerHold(end);
+        }
+        // A full wake lights the panel, but not under a closed cover.
+        if (__atomic_load_n(&tb710fu_panel_hold, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gChargerDark, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&gCoverClosed, __ATOMIC_ACQUIRE) != 1) {
+            __atomic_store_n(&tb710fu_panel_hold, 0u, __ATOMIC_RELEASE);
+            (void)tb710fu_backlight_power(true);
+        }
+
         if (tb710fu_keys_sample(&gSpmi, &gKeys, &pressed) == 0) {
             if (releasingWake) {
                 releasingWake = (pressed & TB710FU_KEY_SAMPLE_POWER) != 0;
@@ -2893,6 +3026,7 @@ void keys_loop(void)
                     pwrSwallowed = true;
                     TB710FU_LOG("keys: power down (asleep) -> wake + backlight ON\n");
                     releaseCoverForPowerKey();
+                    __atomic_store_n(&tb710fu_panel_hold, 0u, __ATOMIC_RELEASE);
                     (void)tb710fu_backlight_power(true);
                     if (auto *root = ::IOService::getPMRootDomain()) {
                         root->requestUserActive(gKeysDevice, "PowerButton");
@@ -2971,6 +3105,9 @@ void keys_loop(void)
                             sysSleepDeadlineNs = 0u;
                             if (tb710fu_backlight_is_off()) {
                                 TB710FU_LOG("cover: open (GPIO66=1) -> wake + backlight ON\n");
+                                // Without power the root domain refuses a full wake while the lid is recorded closed.
+                                if (__atomic_load_n(&gChargerDark, __ATOMIC_ACQUIRE)) publishCover(false);
+                                __atomic_store_n(&tb710fu_panel_hold, 0u, __ATOMIC_RELEASE);
                                 (void)tb710fu_backlight_power(true);
                                 if (auto *root = ::IOService::getPMRootDomain()) {
                                     root->requestUserActive(gKeysDevice, "HallCover");
@@ -3693,6 +3830,33 @@ extern "C" int tb710fu_sleep_deep_set(int mode)
     if (mode == 2 && armcpu_sleep_psci_control(1, ARMCPU_PSCI_STATE_POWERDOWN) < 0) return ENOMEM;
     __atomic_store_n(&gSleepDeepMode, mode, __ATOMIC_RELEASE);
     return 0;
+}
+
+extern "C" int tb710fu_wake_on_charger_get(void)
+{
+    return __atomic_load_n(&gChargerWakeOn, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int tb710fu_wake_on_charger_set(int enabled)
+{
+    if (enabled < 0 || enabled > 1) return EINVAL;
+    if (enabled && !__atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) return ENXIO;
+    __atomic_store_n(&gChargerWakeOn, enabled, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" int tb710fu_charger_wake_text(char *out, size_t size)
+{
+    return snprintf(out, size,
+        "on=%d ready=%u typec=%d battery=%d apid=%d disagree=%u wakes=%u limited=%u read_errors=%u "
+        "dark=%u panel_hold=%u holding=%u holds=%u last_hold_ms=%u last_end=%s",
+        __atomic_load_n(&gChargerWakeOn, __ATOMIC_ACQUIRE), __atomic_load_n(&gChargerReady, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gTypecPower, __ATOMIC_ACQUIRE), tb710fu_battery_external ? tb710fu_battery_external() : -1,
+        gTypecApid, gChargerTrust.disagreements, gChargerWake.wakes, gChargerWake.limited, gChargerWake.errors,
+        __atomic_load_n(&gChargerDark, __ATOMIC_ACQUIRE), __atomic_load_n(&tb710fu_panel_hold, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gChargerAssertion, __ATOMIC_ACQUIRE) ? 1u : 0u, __atomic_load_n(&gChargerHolds, __ATOMIC_RELAXED),
+        __atomic_load_n(&gChargerHoldMs, __ATOMIC_RELAXED),
+        Tb710fuChargerHold::name(__atomic_load_n(&gChargerHoldEnd, __ATOMIC_RELAXED)));
 }
 
 extern "C" int tb710fu_sleep_wake_s_get(void)

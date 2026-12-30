@@ -819,8 +819,12 @@ extern "C" volatile uint32_t native_legacy_panel_off = 0u;
 
 extern "C" void tb710fu_gop_sleep_resume(void) __attribute__((weak_import));
 
+// Tb710fuInputProbe.cpp: a charger woke the tablet, so nothing but the user may light the panel.
+extern "C" volatile uint32_t tb710fu_panel_hold;
+
 extern "C" bool tb710fu_backlight_power(bool on)
 {
+    if (on && __atomic_load_n(&tb710fu_panel_hold, __ATOMIC_ACQUIRE)) return false;
     if (on && tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
     IOLock *lock = ensure_bl_lock();
     if (!lock) return false;
@@ -879,6 +883,7 @@ extern "C" bool tb710fu_backlight_is_off(void)
 
 extern "C" int tb710fu_backlight_set_level(uint32_t level)
 {
+    if (level && __atomic_load_n(&tb710fu_panel_hold, __ATOMIC_ACQUIRE)) return -16;
     if (level && tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
     IOLock *lock = ensure_bl_lock();
     if (!lock) return -12;

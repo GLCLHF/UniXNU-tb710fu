@@ -122,6 +122,115 @@ struct Tb710fuCoverIrq {
     }
 };
 
+// kern.tb710fu_wake_on_charger. Power is 1 external power, 0 none, -1 not readable.
+// PM8550B Type-C block, SID 7 (live.dts qcom,pm8550b@7), base 0x2b00, MISC_STATUS 0x0b. Bits: Linux v6.12
+// qcom_pmic_typec_port.c. Base and VBUS bit for PM8550B (PMIC model 71): this board's adsp.mbn,
+// PmSchgTypec_GetVbusSinkStatus reads base | 0x0b with mask 0x20.
+struct Tb710fuTypec {
+    static constexpr uint32_t kPpid = 7u << 8 | 0x2bu;
+    static constexpr uint8_t kMiscStatus = 0x0bu, kVbusDetect = 1u << 5, kSourceMode = 1u << 6;
+    static int power(uint8_t misc) { return (misc & (kVbusDetect | kSourceMode)) == kVbusDetect ? 1 : 0; }
+};
+
+// The Type-C bit may end a sleep only while it agrees with what the battery manager reports.
+struct Tb710fuChargerTrust {
+    static constexpr uint64_t kDisagreeNs = 5000000000ull;
+    bool trusted;
+    uint64_t sinceNs;
+    uint32_t disagreements;
+
+    void step(int typec, int battery, uint64_t nowNs)
+    {
+        if (typec < 0 || battery < 0) return;
+        if (typec == battery) {
+            trusted = true;
+            sinceNs = 0;
+        } else if (!sinceNs) {
+            sinceNs = nowNs;
+        } else if (nowNs - sinceNs >= kDisagreeNs) {
+            if (trusted || !disagreements) ++disagreements;
+            trusted = false;
+        }
+    }
+};
+
+// One wake per plug-in, sampled at 8 Hz in the sleep wait. Power has to be gone for 2 s to count as
+// unplugged: a PD hard reset removes VBUS for less. Removal never wakes.
+struct Tb710fuChargerWake {
+    static constexpr uint32_t kPresentSamples = 2u, kAbsentSamples = 16u, kMaxErrors = 16u;
+    static constexpr uint32_t kMaxWakes = 3u;
+    static constexpr uint64_t kWindowS = 600u;
+    bool enabled;
+    int plugged;  // -1 until the first reading
+    uint32_t present, absent, errorRun;
+    uint64_t wokeAt[kMaxWakes];
+    uint32_t wakes, limited, errors;
+
+    void begin(bool on, int awakePower)
+    {
+        enabled = on;
+        plugged = awakePower;
+        present = absent = errorRun = 0;
+    }
+
+    // now and hz: the system counter, which runs through sleep.
+    bool sample(int power, uint64_t now, uint64_t hz)
+    {
+        if (!enabled) return false;
+        if (power < 0) {
+            present = 0;
+            ++errors;
+            if (++errorRun >= kMaxErrors) enabled = false;
+            return false;
+        }
+        errorRun = 0;
+        if (plugged < 0) plugged = power;
+        if (!power) {
+            present = 0;
+            if (absent < kAbsentSamples && ++absent == kAbsentSamples) plugged = 0;
+            return false;
+        }
+        absent = 0;
+        if (plugged) return false;
+        if (++present < kPresentSamples) return false;
+        plugged = 1;
+        uint64_t &slot = wokeAt[wakes % kMaxWakes];
+        if (wakes >= kMaxWakes && now - slot < kWindowS * hz) {
+            ++limited;
+            return false;
+        }
+        slot = now;
+        ++wakes;
+        return true;
+    }
+};
+
+// How long the dark wake is kept for the charger handshake.
+struct Tb710fuChargerHold {
+    enum End : uint32_t { None, Timeout, Unplugged, UserWake, SwitchedOff, Slept };
+    static constexpr uint64_t kHoldNs = 90000000000ull, kUnpluggedNs = 3000000000ull;
+    uint64_t startNs, lostNs;
+
+    void begin(uint64_t nowNs) { startNs = nowNs; lostNs = 0; }
+
+    End step(bool enabled, int power, uint64_t nowNs)
+    {
+        if (!enabled) return SwitchedOff;
+        if (nowNs < startNs) return None;  // the caller read its clock before begin
+        if (nowNs - startNs >= kHoldNs) return Timeout;
+        if (power != 0) lostNs = 0;
+        else if (!lostNs) lostNs = nowNs;
+        else if (nowNs - lostNs >= kUnpluggedNs) return Unplugged;
+        return None;
+    }
+
+    static const char *name(uint32_t end)
+    {
+        static const char *const names[] = {"none", "timeout", "unplugged", "user-wake", "switched-off", "slept"};
+        return end < sizeof(names) / sizeof(names[0]) ? names[end] : "?";
+    }
+};
+
 // One 32-byte record of the AOSS sleep statistics (Linux qcom_stats.c, "qcom,rpmh-stats").
 struct Tb710fuRpmhRecord {
     uint32_t type, count;

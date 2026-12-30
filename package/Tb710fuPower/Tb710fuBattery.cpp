@@ -765,6 +765,22 @@ extern "C" int tb710fu_battery_temp_deci_c(void)
     return static_cast<int>(__atomic_load_n(&gBatteryTempDeciC, __ATOMIC_RELAXED));
 }
 
+// 1 external power, 0 none, -1 unknown or older than one missed refresh.
+extern "C" int tb710fu_battery_external(void)
+{
+    IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE);
+    if (!lock) return -1;
+    IOSimpleLockLock(lock);
+    const uint64_t time = gPowerSample.time;
+    const bool known = hasSampleFields(gPowerSample.valid, 1u << BmUsbOnline);
+    const int external = gPowerSample.readings.external ? 1 : 0;
+    IOSimpleLockUnlock(lock);
+    if (!time || !known) return -1;
+    uint64_t ageNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - time, &ageNs);
+    return ageNs > 90000000000ULL ? -1 : external;
+}
+
 // From the standby driver's power notification, thread context.
 extern "C" void tb710fu_battery_power_mark(int wake, const char *reason)
 {

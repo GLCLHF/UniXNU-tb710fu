@@ -176,6 +176,33 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_stats,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, sleep_stats_sysctl, "A", "TB710FU system sleep counters and last wake reason");
 
+static int wake_on_charger_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)arg1;
+    (void)arg2;
+    int val = tb710fu_wake_on_charger_get();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    return tb710fu_wake_on_charger_set(val);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wake_on_charger,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, wake_on_charger_sysctl, "I", "TB710FU wake dark when a charger is plugged in during sleep (0=off 1=on)");
+
+static int charger_wake_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    char text[384] = {0};
+    return power_text_out(req, text, tb710fu_charger_wake_text(text, sizeof(text)), sizeof(text));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_charger_wake_stats,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, charger_wake_sysctl, "A", "TB710FU charger wake counters and state");
+
 static int rpmh_stats_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp;
