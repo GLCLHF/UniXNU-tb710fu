@@ -42,13 +42,15 @@ static void release(void *p) {
 }
 static void *dma_allocate(size_t length, u64 *bus) { void *p = calloc(1, length); *bus = (uintptr_t)p; return p; }
 static void dma_release(size_t length, void *p, u64 bus) { (void)length; (void)bus; free(p); }
+static u64 slept_ns;
 static u64 now(void) { return ticks; }
+static u64 boot_ns(void) { return ticks * 1000000ULL + slept_ns; }
 static void sleep_ms(unsigned ms) { assert(!preemption_depth); ticks += ms; }
 static void poll(void) { nw_mainline_poll(); }
 static void halt(void) { abort(); }
 static void log_line(int level, const char *text) { if (level <= 4) fprintf(stderr, "%s\n", text); }
 static int firmware(const char *name, const u8 **bytes, size_t *length) { (void)name; (void)bytes; (void)length; return -ENOENT; }
-static const struct lx_platform platform = { .now_ms = now, .sleep_ms = sleep_ms, .poll = poll,
+static const struct lx_platform platform = { .now_ms = now, .boottime_ns = boot_ns, .sleep_ms = sleep_ms, .poll = poll,
   .halt = halt, .log = log_line, .alloc = allocate, .free = release, .dma_alloc = dma_allocate,
   .dma_free = dma_release, .fw_get = firmware, .preempt_disable = disable_preemption, .preempt_enable = enable_preemption };
 void nw_wifi_hw_ready(struct ieee80211_hw *hw) { assert(hw == expected_hw); ready_count++; }
@@ -403,6 +405,78 @@ static void passive_bss_lookup(struct net_device *dev, struct ieee80211_channel 
   cfg80211_put_bss(wiphy, reported);
   scan_snapshot(dev); assert(!nw_wifi_bss_count());
 }
+static u8 sent_marker[32];
+static struct nw_scan_want probe;
+static void hear(struct wiphy *wiphy, unsigned mhz, u8 id, const char *name) {
+  u8 address[ETH_ALEN] = {2,3,3,3,3,id}, ie[34] = {WLAN_EID_SSID, strlen(name)}; memcpy(ie + 2, name, strlen(name));
+  struct cfg80211_bss *bss = cfg80211_inform_bss(wiphy, ieee80211_get_channel(wiphy, mhz), CFG80211_BSS_FTYPE_BEACON,
+    address, 0, WLAN_CAPABILITY_ESS, 100, ie, 2 + strlen(name), -4100, GFP_KERNEL);
+  assert(bss); cfg80211_put_bss(wiphy, bss);
+}
+/* The supplicant takes the request and asks for its scan. */
+static int answer(void) {
+  assert(ui.operation == NW_CONTROL_SCAN_REQUEST && ui.ssid_length == 32 && nw_scan_narrow_marker(ui.ssid, 32));
+  memcpy(sent_marker, ui.ssid, 32); memzero_explicit(&ui, sizeof(ui)); status.state = NW_STA_SCANNING;
+  return scan_plan(sent_marker, &probe);
+}
+static void begin_limited(void) { assert(answer() && probe.channels == 1); scan_begin(probe.mhz, 1, false, jiffies); }
+static unsigned age_of(u8 id) {
+  struct nw_bss_info b; unsigned found = 0, age = 0;
+  for (int i = 0; i < nw_wifi_bss_count(); i++) { assert(!nw_wifi_bss_get(i, &b)); if (b.bssid[5] == id) { found++; age = b.age_ms; } }
+  assert(found == 1); return age;
+}
+/* jiffies follow the clock only when it is read, as each worker step does. */
+static void advance(unsigned ms) { ticks += ms; lx_now_ms(); }
+static void limited_menu_scan(struct net_device *dev) {
+  struct wiphy *wiphy = dev->ieee80211_ptr->wiphy; struct nw_control_view done = {0};
+  struct nw_wifi_events callbacks = {.scan_done = scan_completed}; nw_wifi_set_events(&callbacks);
+  struct nw_scan_want want = { .requested = 1, .channels = 1, .names = 1, .mhz = {5785}, .name = {{7, "moshare"}} };
+  nw_wifi_power(0); nw_mainline_run(); nw_wifi_power(1); nw_mainline_run(); memzero_explicit(&ui, sizeof(ui));
+  assert(narrow_idle() && nw_wifi_scan_narrow_get() == 1);
+  /* A full scan holds both networks. */
+  assert(!nw_wifi_menu_scan(NULL, 0) && !ui.ssid_length); memzero_explicit(&ui, sizeof(ui)); scan_begin(NULL, 2, true, jiffies);
+  hear(wiphy, 5180, 1, "other"); hear(wiphy, 5785, 2, "moshare"); event(NW_CONTROL_SCAN_DONE, 0, &done); assert(bss_count == 2);
+  /* After 60 s of sleep the limited scan finds the home network; the other one stays with its true age. */
+  unsigned before = scan_completions; slept_ns += 60000000000ULL; advance(40); nw_mainline_run();
+  assert(age_of(1) >= 60000);
+  assert(!nw_wifi_menu_scan_channels(NULL, 0, &want)); begin_limited(); advance(200);
+  hear(wiphy, 5785, 2, "moshare"); event(NW_CONTROL_SCAN_DONE, 0, &done);
+  assert(scan_completions == before + 1 && !scan_waiting && bss_count == 2 && age_of(1) >= 60240 && age_of(2) < 60000);
+  advance(31000); /* cfg80211 dropped it, the menu has not */
+  assert(!nw_wifi_menu_scan_channels(NULL, 0, &want)); begin_limited(); advance(200);
+  hear(wiphy, 5785, 2, "moshare"); event(NW_CONTROL_SCAN_DONE, 0, &done); assert(bss_count == 2 && age_of(1) >= 91000);
+  /* A nameless beacon is no answer: the full scan follows under the same deadline, and only it is reported. */
+  advance(31000); before = scan_completions; assert(!nw_wifi_menu_scan_channels(NULL, 0, &want)); u64 deadline = scan_deadline;
+  begin_limited(); advance(300); hear(wiphy, 5785, 3, ""); event(NW_CONTROL_SCAN_DONE, 0, &done);
+  assert(scan_completions == before && scan_waiting && scan_deadline == deadline && ui.operation == NW_CONTROL_SCAN_REQUEST && !ui.ssid_length);
+  assert(bss_count == 2 && age_of(3) < 1000 && age_of(1) >= 122000);
+  memzero_explicit(&ui, sizeof(ui)); scan_begin(NULL, 2, true, jiffies); advance(400);
+  event(NW_CONTROL_SCAN_DONE, 0, &done); assert(scan_completions == before + 1 && !scan_waiting && !narrow.full_owed && bss_count == 1);
+  /* Too late for a follow-up: the next request is full. An abort owes one as well. */
+  for (int status_code = 0; status_code < 2; status_code++) {
+    before = scan_completions; assert(!nw_wifi_menu_scan_channels(NULL, 0, &want)); begin_limited(); advance(2000);
+    event(NW_CONTROL_SCAN_DONE, status_code, &done); assert(scan_completions == before + 1 && !scan_waiting);
+    assert(!nw_wifi_menu_scan_channels(NULL, 0, &want) && !ui.ssid_length); memzero_explicit(&ui, sizeof(ui));
+    scan_begin(NULL, 2, true, jiffies); event(NW_CONTROL_SCAN_DONE, 0, &done); assert(!narrow.full_owed);
+  }
+  /* Stale marker after the deadline, a join, a disconnect and the switch. */
+  assert(!nw_wifi_menu_scan_channels(NULL, 0, &want)); u8 stale[32]; memcpy(stale, ui.ssid, 32);
+  advance(SCAN_DEADLINE_MS + 1); nw_mainline_run(); assert(!scan_waiting && !scan_plan(stale, &probe));
+  assert(!nw_wifi_menu_scan_channels(NULL, 0, &want)); assert(!scan_plan(stale, &probe) && !probe.channels); memcpy(stale, ui.ssid, 32);
+  assert(!nw_wifi_connect((const u8 *)"moshare", 7, NULL, "password", 8) && !scan_plan(stale, &probe));
+  assert(nw_wifi_menu_scan_channels(NULL, 0, &want) == NW_MENU_CACHED); nw_wifi_disconnect(); memzero_explicit(&ui, sizeof(ui)); scan_ack_pending = false;
+  nw_wifi_scan_narrow_set(0); assert(!nw_wifi_menu_scan_channels(NULL, 0, &want) && !ui.ssid_length); memzero_explicit(&ui, sizeof(ui));
+  scan_begin(NULL, 2, true, jiffies); event(NW_CONTROL_SCAN_DONE, 0, &done); nw_wifi_scan_narrow_set(1);
+  struct nw_scan_narrow_stats s; nw_wifi_scan_narrow_stats_get(&s); assert(s.requested == 1 && s.scanned == 2 && s.missed == 3 && !s.owed);
+  /* Connected: exactly the unlimited request of before. */
+  status.state = NW_STA_UP; menu_scan_after = 0; advance(MENU_SCAN_INTERVAL_MS);
+  assert(!nw_wifi_menu_scan_channels(NULL, 0, &want) && !ui.ssid_length && !narrow.armed);
+  memzero_explicit(&ui, sizeof(ui)); scan_begin(NULL, 2, true, jiffies); event(NW_CONTROL_SCAN_DONE, 0, &done);
+  assert(status.state == NW_STA_UP); clear_connection(NW_STA_IDLE); menu_scan_after = 0;
+  slept_ns = 0; note_sleep();
+  cfg80211_bss_flush(wiphy); scan_snapshot(dev); assert(!bss_count);
+  puts("PASS: limited menu scan, preserved cache ages, follow-up, stale markers, join, switch and connected state");
+}
 static void connected_menu_scan(void) {
   struct nw_control_view done = {0};
   struct nw_wifi_events callbacks = {.scan_done = scan_completed};
@@ -508,6 +582,7 @@ int main(void) {
   cancel_scanner_join();
   notification_boundary(dev);
   passive_bss_lookup(dev, &channels[1]);
+  limited_menu_scan(dev);
   connected_menu_scan();
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
   lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();

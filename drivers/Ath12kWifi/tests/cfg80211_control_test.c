@@ -162,6 +162,59 @@ static int run_scan(u32 frequency) {
   if (frequency) assert(!nw_control_put_u32(&request, NW_CONTROL_ATTR_SCAN_FREQUENCIES, frequency));
   return exchange();
 }
+static void finish_scan(struct net_device *dev, unsigned first, unsigned second, bool passive);
+static struct nw_scan_want planned; static int plan_narrow, plans, begins; static unsigned begun; static bool begun_limited, begun_complete;
+static int plan(const u8 *marker, struct nw_scan_want *want) {
+  locked(); assert(nw_scan_narrow_marker(marker, 32)); plans++; *want = planned; return plan_narrow;
+}
+static void scan_began(const u16 *mhz, unsigned count, bool complete, unsigned long start) {
+  (void)start; locked(); begins++; begun = count; begun_limited = mhz != NULL; begun_complete = complete;
+  for (unsigned i = 0; mhz && i < count; i++) assert(mhz[i] == rdev->scan_req->req.channels[i]->center_freq);
+}
+static int marker_scan(u32 frequency) {
+  begin(NW_CONTROL_SCAN);
+  u8 ssids[33] = {32}; memcpy(ssids + 1, NW_SCAN_MARKER, NW_SCAN_MARKER_PREFIX);
+  assert(!nw_control_put(&request, NW_CONTROL_ATTR_SCAN_SSIDS, ssids, sizeof(ssids)));
+  if (frequency) assert(!nw_control_put_u32(&request, NW_CONTROL_ATTR_SCAN_FREQUENCIES, frequency));
+  return exchange();
+}
+static void end_scan(struct net_device *dev, unsigned channels, unsigned names) {
+  struct cfg80211_scan_request *req = &rdev->scan_req->req;
+  assert(req->n_channels == channels && req->n_ssids == names);
+  for (unsigned i = 0; i < names; i++) assert(!nw_scan_narrow_marker(req->ssids[i].ssid, req->ssids[i].ssid_len));
+  if (names) assert(!req->ssids[names - 1].ssid_len);
+  if (names > 1) assert(req->ssids[0].ssid_len == 7 && !memcmp(req->ssids[0].ssid, "moshare", 7));
+  nl80211_send_scan_msg(rdev, nl80211_build_scan_msg(rdev, &wdev, false));
+  kfree(rdev->scan_req); rdev->scan_req = NULL; dev_put(dev);
+}
+/* Channel 5785 is passive here, as channel 64 is on the board. */
+static void menu_scans(struct net_device *dev) {
+  const struct nw_cfg80211_observer callbacks = { .event = observe, .scan_plan = plan, .scan_begin = scan_began };
+  const bool connected = wdev.connected; wdev.connected = false;
+  nw_cfg80211_observe(&callbacks);
+  planned = (struct nw_scan_want){ .channels = 1, .names = 1, .mhz = {5785}, .name = {{7, "moshare"}} };
+  plan_narrow = 1;
+  assert(marker_scan(0) == NW_CONTROL_OK && begun == 1 && begun_limited && !begun_complete); end_scan(dev, 1, 0);
+  planned.mhz[0] = 5180;
+  assert(marker_scan(0) == NW_CONTROL_OK && begun == 1 && begun_limited); end_scan(dev, 1, 2);
+  planned.channels = 2; planned.mhz[1] = 5805; /* disabled: only the usable channel is visited */
+  assert(marker_scan(0) == NW_CONTROL_OK && begun == 1 && begun_limited); end_scan(dev, 1, 2);
+  planned.mhz[0] = 5955; planned.mhz[1] = 4000; /* nothing usable: all channels */
+  assert(marker_scan(0) == NW_CONTROL_OK && begun == 2 && !begun_limited && begun_complete); end_scan(dev, 2, 2);
+  planned.channels = 1; planned.mhz[0] = 5785; plan_narrow = 0; /* refused plan */
+  assert(marker_scan(0) == NW_CONTROL_OK && begun == 2 && !begun_limited); end_scan(dev, 2, 2);
+  plan_narrow = 1; wdev.connected = true;
+  assert(marker_scan(0) == NW_CONTROL_OK && begun == 2 && !begun_limited); end_scan(dev, 2, 2);
+  wdev.connected = false; /* the supplicant's own frequency list wins */
+  assert(marker_scan(5180) == NW_CONTROL_OK && begun == 1 && !begun_limited && !begun_complete); end_scan(dev, 1, 2);
+  const int before = plans; /* scans of the supplicant never ask for a plan */
+  assert(run_scan(0) == NW_CONTROL_OK && plans == before && begun == 2 && !begun_limited); finish_scan(dev, 5180, 5785, false);
+  assert(run_scan(5785) == NW_CONTROL_OK && plans == before && !begun_limited); finish_scan(dev, 5785, 0, true);
+  const struct nw_cfg80211_observer plain = { .event = observe }; nw_cfg80211_observe(&plain);
+  planned.names = 0; assert(marker_scan(0) == NW_CONTROL_OK); end_scan(dev, 2, 1);
+  nw_cfg80211_observe(&plain); wdev.connected = connected;
+  puts("PASS menu scan marker is replaced, limited, refused and never sent");
+}
 static void finish_scan(struct net_device *dev, unsigned first, unsigned second, bool passive) {
   assert(rdev->scan_req);
   struct cfg80211_scan_request *req = &rdev->scan_req->req;
@@ -287,6 +340,7 @@ int main(void) {
   assert(submissions[0] == 2 && submissions[1] == 3 && resets == 1);
   assert(run_scan(5785) == NW_CONTROL_OK); finish_scan(dev, 5785, 0, true);
   assert(submissions[0] == 2 && submissions[1] == 3 && resets == 1);
+  menu_scans(dev);
   begin(NW_CONTROL_SET_PORT); nw_control_reply_state(&request, previous, 0);
   nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1); assert(exchange() == NW_CONTROL_STALE && ports == 1);
   assert(!nw_cfg80211_set_power(0) && stops == 2 && !netif_running(dev));

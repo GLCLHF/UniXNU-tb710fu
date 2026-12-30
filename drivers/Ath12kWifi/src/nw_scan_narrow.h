@@ -73,7 +73,8 @@ static inline int nw_scan_narrow_wanted(const struct nw_scan_narrow *n, const ui
     if (length && n->want.name[i].length == length && !memcmp(n->want.name[i].bytes, ssid, length)) return 1;
   return 0;
 }
-/* A second request shares the pending answer. Widen it unless it is covered. */
+/* A second request shares the pending answer. Widen it unless it is covered,
+ * and probe for its names too if the scan has not left yet. */
 static inline void nw_scan_narrow_share(struct nw_scan_narrow *n, const struct nw_scan_want *want) {
   if (!n->armed && !n->running) return;
   int covered = want && want->channels;
@@ -84,7 +85,11 @@ static inline void nw_scan_narrow_share(struct nw_scan_narrow *n, const struct n
   }
   for (unsigned i = 0; covered && i < want->names; i++)
     covered = n->want.names && nw_scan_narrow_wanted(n, want->name[i].bytes, want->name[i].length);
-  if (!covered) n->widen = 1;
+  if (covered) return;
+  n->widen = 1;
+  for (unsigned i = 0; want && i < want->names && n->want.names < NW_SCAN_NAMES_MAX; i++)
+    if (!n->want.names || !nw_scan_narrow_wanted(n, want->name[i].bytes, want->name[i].length))
+      n->want.name[n->want.names++] = want->name[i];
 }
 /* idle: the request still waits and nothing else has been queued. */
 static inline enum nw_scan_verdict nw_scan_narrow_finish(struct nw_scan_narrow *n, int ok, int found,

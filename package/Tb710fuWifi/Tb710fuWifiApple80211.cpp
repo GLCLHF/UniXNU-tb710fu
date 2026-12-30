@@ -34,6 +34,7 @@ extern "C" {
 #include <kern/thread_call.h>
 #include <sys/systm.h>
 #include <stdarg.h>
+#include "Tb710fuWifiScan.h"
 #include "nw_abi.h"
 #include "nw_control_endpoint.h"
 
@@ -628,6 +629,17 @@ int copy_association(const apple80211req &rq, assoc_parameters &out) {
   memset(&wire, 0, sizeof wire);
   return error;
 }
+// The channels and names of a scan request. False: only a full scan answers it.
+bool copy_scan_want(const apple80211req &rq, bool multiple, nw_scan_want &want) {
+  const uint32_t bytes = multiple ? kScanMultipleBytes : kScanSingleBytes;
+  memset(&want, 0, sizeof want);
+  if (rq.req_len != bytes) return false;
+  uint8_t *raw = static_cast<uint8_t *>(IOMallocData(bytes));
+  if (!raw) return false;
+  const bool parsed = !copy_in(rq, raw, bytes) && tb710fu_scan_parse(raw, bytes, multiple, &want);
+  IOFreeData(raw, bytes);
+  return parsed;
+}
 unsigned gResultsShown;
 int map_state(unsigned s) { switch (s) { case NW_STA_SCANNING: return 1; case NW_STA_AUTH: return 2; case NW_STA_ASSOC: case NW_STA_KEYS: return 3; case NW_STA_UP: return 4; default: return 0; } }
 
@@ -684,10 +696,14 @@ int apple80211(bool set, apple80211req &rq) {
       if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
       // Coalesce requests without moving the cached response deadline. The
       // worker checks link state, freshness and throttling under one lock.
+      nw_scan_want want;
+      copy_scan_want(rq, type == kScanReqMultiple, want);
       unsigned expected = ScanIdle;
-      if (!__atomic_compare_exchange_n(&gScanning, &expected, ScanRadio, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      if (!__atomic_compare_exchange_n(&gScanning, &expected, ScanRadio, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        nw_wifi_menu_scan_share(&want);
         return 0;
-      int result = nw_wifi_menu_scan(ssidLength && ssidLength <= 32 ? ssid : nullptr, ssidLength <= 32 ? ssidLength : 0);
+      }
+      int result = nw_wifi_menu_scan_channels(ssidLength && ssidLength <= 32 ? ssid : nullptr, ssidLength <= 32 ? ssidLength : 0, &want);
       if (result == NW_MENU_CACHED) {
         expected = ScanRadio;
         if (!__atomic_compare_exchange_n(&gScanning, &expected, ScanCached, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))

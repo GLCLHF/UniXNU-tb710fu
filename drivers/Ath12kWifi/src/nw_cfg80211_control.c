@@ -10,6 +10,7 @@
 #include "nw_cfg80211_control.h"
 #include "nw_scan_policy.h"
 #include "nw_bss_policy.h"
+#include "nw_scan_narrow.h"
 
 static struct net_device *primary;
 static struct nw_cfg80211_observer observer;
@@ -73,7 +74,29 @@ static void close_primary(void) {
   dev_close(primary);
   if (reg_reset_hook) reg_reset_hook();
 }
-static int scan(struct cfg80211_registered_device *rdev, const struct nw_control_view *view) {
+/* Holds what replaces the marker and the empty frequency list of a menu scan. */
+struct menu_scan {
+  struct nw_scan_want want;
+  unsigned ssids, channels;
+  u16 mhz[NW_WIFI_MAX_CHANNELS];
+  u8 ssid[(NW_SCAN_NAMES_MAX + 1) * 33], freqs[NW_WIFI_MAX_CHANNELS * 4];
+};
+static void menu_scan_prepare(struct wiphy *wiphy, const u8 *marker, struct menu_scan *menu) {
+  const int narrow = observer.scan_plan && observer.scan_plan(marker, &menu->want) && !primary->ieee80211_ptr->connected;
+  const unsigned room = min_t(unsigned, wiphy->max_scan_ssids, NW_SCAN_NAMES_MAX + 1);
+  for (unsigned i = 0; i < menu->want.names && menu->ssids + 1 < room; i++, menu->ssids++) {
+    menu->ssid[menu->ssids * 33] = menu->want.name[i].length;
+    memcpy(menu->ssid + menu->ssids * 33 + 1, menu->want.name[i].bytes, menu->want.name[i].length);
+  }
+  if (room) menu->ssids++; /* zeroed: the wildcard */
+  for (unsigned i = 0; narrow && i < menu->want.channels; i++) {
+    struct ieee80211_channel *channel = ieee80211_get_channel(wiphy, menu->want.mhz[i]);
+    if (!channel || !nw_scan_channel_usable(channel)) continue;
+    menu->mhz[menu->channels] = menu->want.mhz[i];
+    put_unaligned_le32(menu->want.mhz[i], menu->freqs + 4 * menu->channels++);
+  }
+}
+static int scan_request(struct cfg80211_registered_device *rdev, const struct nw_control_view *view, struct menu_scan **slot) {
   struct wiphy *wiphy = &rdev->wiphy;
   size_t ssid_bytes, freq_bytes, ie_bytes;
   const u8 *ssids = nw_control_get(view, NW_CONTROL_ATTR_SCAN_SSIDS, &ssid_bytes);
@@ -81,6 +104,16 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
   const u8 *ies = nw_control_get(view, NW_CONTROL_ATTR_IE, &ie_bytes);
   if (!rdev->ops->scan) return -EOPNOTSUPP;
   if (rdev->scan_req || rdev->scan_msg) return -EBUSY;
+  struct menu_scan *menu = NULL;
+  if (ssid_bytes == 33 && nw_scan_narrow_marker(ssids + 1, ssids[0])) {
+    /* The marker is ours and must never reach the air. */
+    menu = *slot = kzalloc(sizeof(*menu), GFP_KERNEL);
+    if (!menu) return -ENOMEM;
+    menu_scan_prepare(wiphy, ssids + 1, menu);
+    ssids = menu->ssid; ssid_bytes = menu->ssids * 33;
+    if (!freq_bytes && menu->channels) { freqs = menu->freqs; freq_bytes = menu->channels * 4; }
+    else menu->channels = 0;
+  }
   if (ssid_bytes % 33 || ssid_bytes / 33 > wiphy->max_scan_ssids || freq_bytes % 4 ||
       freq_bytes / 4 > 256 || ie_bytes > wiphy->max_scan_ie_len) return -EINVAL;
   unsigned channels = freq_bytes ? freq_bytes / 4 : ieee80211_get_num_supported_channels(wiphy);
@@ -129,13 +162,21 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
   request->req.scan_start = jiffies; request->req.tsf_report_link_id = -1;
   const unsigned one_mhz = request->req.n_channels == 1 ? request->req.channels[0]->center_freq : 0;
   const unsigned total = request->req.n_channels, probes = request->req.n_ssids;
+  const unsigned long start = request->req.scan_start;
   rdev->scan_req = request;
   int result = cfg80211_scan(rdev);
   lx_log(6, "wifi: scan start gen=%llu channels=%u one_mhz=%u probes=%u rc=%d",
          (unsigned long long)generation, total, one_mhz, probes, result);
   if (result) { rdev->scan_req = NULL; kfree(request); return result; }
+  if (observer.scan_begin)
+    observer.scan_begin(menu && menu->channels ? menu->mhz : NULL, total, !freq_bytes, start);
   dev_hold(primary); nl80211_send_scan_start(rdev, primary->ieee80211_ptr);
   return 0;
+}
+static int scan(struct cfg80211_registered_device *rdev, const struct nw_control_view *view) {
+  struct menu_scan *menu = NULL;
+  int result = scan_request(rdev, view, &menu);
+  kfree(menu); return result;
 }
 static int snapshot_build(struct cfg80211_registered_device *rdev) {
   snapshot_free(); struct bss_snapshot **tail = &snapshot;

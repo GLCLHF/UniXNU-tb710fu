@@ -77,6 +77,10 @@ int main(void) {
   reset(); assert(nw_scan_narrow_arm(&n, &home, 1, marker)); nw_scan_narrow_share(&n, &home); assert(!n.widen);
   nw_scan_narrow_share(&n, &place); assert(n.widen && !nw_scan_narrow_plan(&n, marker, 1, &out));
   assert(nw_scan_narrow_arm(&n, &place, 1, marker) && !n.widen && nw_scan_narrow_plan(&n, marker, 1, &out));
+  nw_scan_narrow_share(&n, &home); assert(!n.widen); /* already consumed */
+  assert(nw_scan_narrow_arm(&n, &place, 1, marker)); nw_scan_narrow_share(&n, &home); nw_scan_narrow_share(&n, &home);
+  assert(!nw_scan_narrow_plan(&n, marker, 1, &out) && out.names == 1 && !memcmp(out.name[0].bytes, "moshare", 7));
+  assert(nw_scan_narrow_arm(&n, &place, 1, marker) && nw_scan_narrow_plan(&n, marker, 1, &out));
   nw_scan_narrow_begin(&n, 1, 0, three, 3); nw_scan_narrow_share(&n, NULL); assert(n.widen);
   assert(nw_scan_narrow_finish(&n, 1, 1, 1, 100) == NW_SCAN_FOLLOW_UP);
   reset(); nw_scan_narrow_share(&n, &home); assert(!n.widen);

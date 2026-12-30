@@ -97,6 +97,15 @@ void nw_wifi_set_events(const struct nw_wifi_events *ev);
 int nw_wifi_scan(const uint8_t *ssid, size_t len);                       /* ssid may be NULL (all networks) */
 enum { NW_MENU_CACHED = 1 }; /* Distinct from negative platform-specific errno values. */
 int nw_wifi_menu_scan(const uint8_t *ssid, size_t len);
+/* The same with the caller's channels; want may be NULL. Only an idle station narrows. */
+int nw_wifi_menu_scan_channels(const uint8_t *ssid, size_t len, const struct nw_scan_want *want);
+/* The caller waits for the scan already requested. */
+void nw_wifi_menu_scan_share(const struct nw_scan_want *want);
+/* These three take no lock and may be called before the module starts. */
+struct nw_scan_narrow_stats { uint32_t requested, scanned, narrow, full, missed, owed; };
+void nw_wifi_scan_narrow_set(int enabled);
+int nw_wifi_scan_narrow_get(void);
+void nw_wifi_scan_narrow_stats_get(struct nw_scan_narrow_stats *out);
 int nw_wifi_bss_count(void);
 int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on success */
 int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen);   /* pass NULL: open network */
