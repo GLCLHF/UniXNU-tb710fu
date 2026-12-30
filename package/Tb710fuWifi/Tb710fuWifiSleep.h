@@ -8,7 +8,7 @@
 
 struct tb710fu_wifi_sleep {
     uint32_t kept;          /* generation that keeps its link, 0 for none */
-    uint32_t keeps, lost;   /* sleeps begun with the link kept; links lost before the wake notice */
+    uint32_t keeps, lost;   /* sleeps begun with the link kept; links lost in one or within 10 s of it */
 };
 
 enum tb710fu_wifi_sleep_action {
@@ -17,6 +17,12 @@ enum tb710fu_wifi_sleep_action {
     kWifiSleepPark,         /* turn the radio off until the generation changes */
     kWifiSleepWoke,         /* awake again with the link never turned off here */
 };
+
+/* An old link may be missing a group key or be unknown to the access point. */
+static inline int tb710fu_wifi_sleep_trusted(uint64_t slept_ms, int minutes)
+{
+    return minutes > 0 && slept_ms <= (uint64_t)minutes * 60000u;
+}
 
 /* allowed is only read for a new sleep, so a later change of the switch waits for the next one. */
 static inline enum tb710fu_wifi_sleep_action

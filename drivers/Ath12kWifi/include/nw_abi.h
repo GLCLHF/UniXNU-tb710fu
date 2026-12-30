@@ -108,6 +108,7 @@ int nw_wifi_scan_narrow_get(void);
 void nw_wifi_scan_narrow_stats_get(struct nw_scan_narrow_stats *out);
 /* Worker only, after READY. Bits 0-3: WoW, ARP/NS, GTK rekey and keepalive offload. */
 uint32_t nw_wifi_sleep_services(void);
+void nw_wifi_link_probe(void);                    /* worker only: ask the access point whether the link still exists */
 void nw_wifi_country_hold_set(int enabled);
 int nw_wifi_country_hold_get(void);
 void nw_wifi_country_stats_get(uint32_t *sent, uint32_t *done, uint32_t *held);

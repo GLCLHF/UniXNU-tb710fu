@@ -42,8 +42,9 @@ static int tb710fu_wifi_country_hold_sysctl SYSCTL_HANDLER_ARGS
     return 0;
 }
 
-/* 0 (default): the radio goes off at every system sleep. 1: an established link
- * stays up, unless kern.tb710fu_sleep_deep is set. Read when a sleep begins. */
+/* 0 (default): the radio goes off at every system sleep. N: an established link
+ * stays up, unless kern.tb710fu_sleep_deep is set, and is used again after at
+ * most N minutes of sleep; after a longer one the station joins again. */
 static int tb710fu_wifi_sleep_keep_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)arg1;
@@ -51,7 +52,7 @@ static int tb710fu_wifi_sleep_keep_sysctl SYSCTL_HANDLER_ARGS
     int value = tb710fu_wifi_sleep_keep_get();
     const int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
-    if (value != 0 && value != 1) return EINVAL;
+    if (value < 0 || value > 1440) return EINVAL;
     tb710fu_wifi_sleep_keep_set(value);
     return 0;
 }
@@ -65,7 +66,7 @@ static int tb710fu_wifi_sleep_status_sysctl SYSCTL_HANDLER_ARGS
     uint32_t s[4];
     char text[160];
     tb710fu_wifi_sleep_stats_get(s);
-    snprintf(text, sizeof(text), "enabled=%d kept=%u lost=%u slept_ms=%u wow=%u arp=%u gtk=%u keepalive=%u",
+    snprintf(text, sizeof(text), "minutes=%d kept=%u lost=%u slept_ms=%u wow=%u arp=%u gtk=%u keepalive=%u",
              tb710fu_wifi_sleep_keep_get(), s[0], s[1], s[2],
              s[3] & 1u, (s[3] >> 1) & 1u, (s[3] >> 2) & 1u, (s[3] >> 3) & 1u);
     return SYSCTL_OUT(req, text, strlen(text) + 1);
@@ -93,7 +94,7 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_country_hold, CTLTYPE_INT | CTLFLAG_RW
     NULL, 0, tb710fu_wifi_country_hold_sysctl, "I", "Hold back the Wi-Fi firmware country scan after a wake");
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_sleep_keep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, tb710fu_wifi_sleep_keep_sysctl, "I", "Keep an established Wi-Fi link through system sleep");
+    NULL, 0, tb710fu_wifi_sleep_keep_sysctl, "I", "Minutes of system sleep an established Wi-Fi link is kept for, 0 for none");
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_sleep_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, tb710fu_wifi_sleep_status_sysctl, "A", "Wi-Fi links kept through sleep and firmware sleep services");

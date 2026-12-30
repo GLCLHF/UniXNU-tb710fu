@@ -546,6 +546,13 @@ int nw_wifi_bss_get(int index, struct nw_bss_info *out) {
   lx_shared_spin_unlock(&boundary_lock); return result;
 }
 void nw_wifi_status_get(struct nw_wifi_status *out) { lx_shared_spin_lock(&boundary_lock); *out = status; lx_shared_spin_unlock(&boundary_lock); }
+/* mac80211 sends a null frame and disconnects if it is never acknowledged. */
+void nw_wifi_link_probe(void) {
+  struct net_device *dev = nw_cfg80211_primary(); struct nw_wifi_status now; nw_wifi_status_get(&now);
+  if (now.state != NW_STA_UP || !dev || !netif_running(dev)) return;
+  struct ieee80211_vif *vif = wdev_to_ieee80211_vif(dev->ieee80211_ptr);
+  if (vif) ieee80211_beacon_loss(vif);
+}
 void nw_mainline_rate_update(const u8 *bssid, unsigned rate) {
   lx_shared_spin_lock(&boundary_lock);
   if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) status.tx_rate_100kbps = rate;

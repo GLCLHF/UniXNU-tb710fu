@@ -34,6 +34,8 @@ int main(void)
     /* The counter wraps. */
     EXPECT(0xffffffffu, 1, 1, kWifiSleepKeep);
     EXPECT(0, 1, 1, kWifiSleepWoke);
+    if (!tb710fu_wifi_sleep_trusted(600000, 10) || tb710fu_wifi_sleep_trusted(600001, 10) ||
+        tb710fu_wifi_sleep_trusted(0, 0) || !tb710fu_wifi_sleep_trusted(86400000, 1440)) { puts("FAIL trusted"); failed = 1; }
     if (s.keeps != 5 || s.lost != 1) { printf("FAIL counts %u %u\n", s.keeps, s.lost); failed = 1; }
     if (!failed) puts("PASS: sleep with the switch off, link kept, lost, not connected, missed wake and wrap");
     return failed;

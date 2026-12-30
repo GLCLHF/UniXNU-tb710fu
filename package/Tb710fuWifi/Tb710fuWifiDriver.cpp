@@ -1626,10 +1626,12 @@ int controlStart(void)
 // acknowledgement if another sleep starts before the worker sees the wake.
 static uint32_t gSleepGeneration;
 static uint32_t gSleepAck;
-static int gSleepKeep;              // kern.tb710fu_wifi_sleep_keep
+static int gSleepKeep;              // kern.tb710fu_wifi_sleep_keep, minutes
 static uint32_t gFirmwareServices;  // nw_wifi_sleep_services() at READY
 static tb710fu_wifi_sleep gSleep;
 static uint64_t gSleepLead;         // boot clock minus awake clock when the link was kept
+static bool gSleepTimed;            // gSleepLead is set; it spans sleeps whose wake was not seen
+static uint64_t gSleepCheckAt;      // when to look at a kept link again after a wake
 static uint32_t gSleepFrames, gSleptMs;
 
 static bool wifiLinkUp(void)
@@ -1640,10 +1642,9 @@ static bool wifiLinkUp(void)
 }
 
 // The link needs memory, SMMU and PCIe powered, which deep sleep may take away.
-static bool wifiSleepMayKeep(void)
+static bool wifiDeepSleepOff(void)
 {
-    return __atomic_load_n(&gSleepKeep, __ATOMIC_ACQUIRE) &&
-        (!tb710fu_sleep_deep_get || tb710fu_sleep_deep_get() == 0);
+    return !tb710fu_sleep_deep_get || tb710fu_sleep_deep_get() == 0;
 }
 
 static uint64_t wifiSleepLead(void)
@@ -1763,11 +1764,13 @@ int stageAth12k(uint32_t mode)
     for (;;) {
         const uint32_t request = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
         const bool asleep = request & 1u;
-        const auto action = tb710fu_wifi_sleep_next(&gSleep, request, asleep && wifiSleepMayKeep(),
-                                                    asleep && wifiLinkUp());
+        const auto action = tb710fu_wifi_sleep_next(&gSleep, request,
+                                                    asleep && __atomic_load_n(&gSleepKeep, __ATOMIC_ACQUIRE),
+                                                    asleep && wifiLinkUp() && wifiDeepSleepOff());
         if (action == kWifiSleepKeep) {
-            gSleepLead = wifiSleepLead();
-            gSleepFrames = nw_wifi_stats.frames;
+            if (!gSleepTimed) { gSleepLead = wifiSleepLead(); gSleepFrames = nw_wifi_stats.frames; }
+            gSleepTimed = true;
+            gSleepCheckAt = 0;
             printf("TB710FU Wifi: standby link kept generation=%u\n", request);
             __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
         } else if (action == kWifiSleepWoke) {
@@ -1776,7 +1779,19 @@ int stageAth12k(uint32_t mode)
             __atomic_store_n(&gSleptMs, slept > UINT32_MAX ? UINT32_MAX : (uint32_t)slept, __ATOMIC_RELAXED);
             printf("TB710FU Wifi: standby link after wake slept_ms=%llu up=%d frames=%u\n",
                    (unsigned long long)slept, wifiLinkUp(), nw_wifi_stats.frames - gSleepFrames);
+            gSleepTimed = false;
+            if (tb710fu_wifi_sleep_trusted(slept, __atomic_load_n(&gSleepKeep, __ATOMIC_ACQUIRE))) {
+                // The AP may have dropped us unnoticed: ask it now, look at the result later.
+                nw_wifi_link_probe();
+                gSleepCheckAt = pNow() + 10000ull;
+            } else {
+                sheng_wifi_system_power(false);
+                sheng_wifi_system_power(true);
+                printf("TB710FU Wifi: standby link too old, joining again\n");
+            }
         } else if (action == kWifiSleepPark) {
+            gSleepTimed = false;
+            gSleepCheckAt = 0;
             sheng_wifi_system_power(false);
             printf("TB710FU Wifi: standby radio parked generation=%u\n", request);
             __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
@@ -1813,6 +1828,12 @@ int stageAth12k(uint32_t mode)
          * no-op until the first scan has been armed, and it disarms itself as
          * soon as the station associates or userspace takes the channel. */
         (void)wifiScanRetryDue(now);
+        if (gSleepCheckAt && now >= gSleepCheckAt) {
+            gSleepCheckAt = 0;
+            const bool up = wifiLinkUp();
+            if (!up) ++gSleep.lost;
+            printf("TB710FU Wifi: standby link 10 s after wake up=%d frames=%u\n", up, nw_wifi_stats.frames - gSleepFrames);
+        }
         if (now >= nextReport) {
             nextReport = now + 30000ull;
             struct nw_wifi_status st = {};
@@ -1909,7 +1930,7 @@ void wifiWorker(void *, wait_result_t)
 } /* namespace */
 
 extern "C" int tb710fu_wifi_sleep_keep_get(void) { return __atomic_load_n(&gSleepKeep, __ATOMIC_ACQUIRE); }
-extern "C" void tb710fu_wifi_sleep_keep_set(int keep) { __atomic_store_n(&gSleepKeep, keep != 0, __ATOMIC_RELEASE); }
+extern "C" void tb710fu_wifi_sleep_keep_set(int keep) { __atomic_store_n(&gSleepKeep, keep, __ATOMIC_RELEASE); }
 extern "C" void tb710fu_wifi_sleep_stats_get(uint32_t out[4])
 {
     out[0] = __atomic_load_n(&gSleep.keeps, __ATOMIC_RELAXED);
