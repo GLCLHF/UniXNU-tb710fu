@@ -50,6 +50,12 @@ int tb710fu_spmi_find_apid(const struct tb710fu_spmi *spmi, uint32_t ppid, int *
 
 int tb710fu_spmi_read8(const struct tb710fu_spmi *spmi, int apid, uint8_t reg, uint8_t *value)
 {
+    return tb710fu_spmi_read8_bounded(spmi, apid, reg, value, TB710FU_SPMI_POLLS);
+}
+
+int tb710fu_spmi_read8_bounded(const struct tb710fu_spmi *spmi, int apid, uint8_t reg, uint8_t *value,
+                               unsigned polls)
+{
     uint32_t apids = 0u;
     uint32_t channel;
     unsigned poll;
@@ -65,7 +71,7 @@ int tb710fu_spmi_read8(const struct tb710fu_spmi *spmi, int apid, uint8_t reg, u
                   channel + TB710FU_SPMI_CMD,
                   ((uint32_t)TB710FU_SPMI_OP_EXT_READL << 27) | ((uint32_t)reg << 4));
     if (spmi->barrier) spmi->barrier(spmi->ctx);
-    for (poll = 0u; poll < TB710FU_SPMI_POLLS; ++poll) {
+    for (poll = 0u; poll < polls; ++poll) {
         const uint32_t status = spmi->read32(spmi->ctx, spmi->obs,
                                              channel + TB710FU_SPMI_STATUS);
 

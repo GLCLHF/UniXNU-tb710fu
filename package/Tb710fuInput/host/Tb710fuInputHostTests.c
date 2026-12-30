@@ -860,6 +860,16 @@ static uint32_t spmi_read32(void *ctx, void *window, uint32_t offset)
     return plane->words[offset / 4u];
 }
 
+static unsigned spmi_status_reads;
+static uint32_t spmi_hung_read32(void *ctx, void *window, uint32_t offset)
+{
+    if (window == ctx && (offset % TB710FU_SPMI_OBS_APID_STRIDE) == TB710FU_SPMI_STATUS) {
+        ++spmi_status_reads;
+        return 0u;
+    }
+    return spmi_read32(ctx, window, offset);
+}
+
 static void spmi_write32(void *ctx, void *window, uint32_t offset, uint32_t value)
 {
     struct spmi_plane *plane = (struct spmi_plane *)window;
@@ -931,6 +941,20 @@ static void test_spmi_and_keys(void)
     CHECK_EQ(value, 0x00u);
     CHECK_EQ(tb710fu_spmi_read8(&spmi, 33, 0u, &value), 4);
     CHECK_EQ(tb710fu_spmi_read8(&spmi, -1, 0u, &value), 4);
+
+    /* A bus that never answers: the short read gives up 50 times sooner than the key read. */
+    spmi.read32 = spmi_hung_read32;
+    spmi.ctx = &obs_plane;
+    value = 0x5Au;
+    spmi_status_reads = 0u;
+    CHECK_EQ(tb710fu_spmi_read8_bounded(&spmi, 5, 0x0Bu, &value, TB710FU_SPMI_POLLS_SHORT), 1);
+    CHECK_EQ(spmi_status_reads, 2000u);
+    spmi_status_reads = 0u;
+    CHECK_EQ(tb710fu_spmi_read8(&spmi, 5, TB710FU_PON_RT_STS, &value), 1);
+    CHECK_EQ(spmi_status_reads, 100000u);
+    CHECK_EQ(value, 0x5Au);
+    spmi.read32 = spmi_read32;
+    spmi.ctx = NULL;
 
     /* An unknown PPID is reported, not guessed. */
     {

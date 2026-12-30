@@ -35,6 +35,7 @@
 #define TB710FU_SPMI_STATUS_DONE     (1u << 0)
 #define TB710FU_SPMI_STATUS_ERRORS   0x0Eu
 #define TB710FU_SPMI_POLLS           100000u
+#define TB710FU_SPMI_POLLS_SHORT     2000u
 
 struct tb710fu_spmi {
     void *core;   /* spmi@c400000 reg[0], 0x3000 bytes */
@@ -59,5 +60,9 @@ int tb710fu_spmi_find_apid(const struct tb710fu_spmi *spmi, uint32_t ppid, int *
 /* One register byte through the observer channel: 0 ok, 1 timeout, 2 hardware
  * error, 4 invalid arguments. `*value` is preserved on failure. */
 int tb710fu_spmi_read8(const struct tb710fu_spmi *spmi, int apid, uint8_t reg, uint8_t *value);
+
+/* The same with its own bound on the status polls. */
+int tb710fu_spmi_read8_bounded(const struct tb710fu_spmi *spmi, int apid, uint8_t reg, uint8_t *value,
+                               unsigned polls);
 
 #endif /* TB710FU_SPMI_H */

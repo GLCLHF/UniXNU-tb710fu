@@ -157,12 +157,12 @@ struct Tb710fuChargerTrust {
 // One wake per plug-in, sampled at 8 Hz in the sleep wait. Power has to be gone for 2 s to count as
 // unplugged: a PD hard reset removes VBUS for less. Removal never wakes.
 struct Tb710fuChargerWake {
-    static constexpr uint32_t kPresentSamples = 2u, kAbsentSamples = 16u, kMaxErrors = 16u;
+    static constexpr uint32_t kPresentSamples = 2u, kAbsentSamples = 16u;
     static constexpr uint32_t kMaxWakes = 3u;
     static constexpr uint64_t kWindowS = 600u;
     bool enabled;
     int plugged;  // -1 until the first reading
-    uint32_t present, absent, errorRun;
+    uint32_t present, absent;
     uint64_t wokeAt[kMaxWakes];
     uint32_t wakes, limited, errors;
 
@@ -170,7 +170,7 @@ struct Tb710fuChargerWake {
     {
         enabled = on;
         plugged = awakePower;
-        present = absent = errorRun = 0;
+        present = absent = 0;
     }
 
     // now and hz: the system counter, which runs through sleep.
@@ -178,12 +178,10 @@ struct Tb710fuChargerWake {
     {
         if (!enabled) return false;
         if (power < 0) {
-            present = 0;
             ++errors;
-            if (++errorRun >= kMaxErrors) enabled = false;
+            enabled = false;  // a hung bus must not slow the key poll again in this sleep
             return false;
         }
-        errorRun = 0;
         if (plugged < 0) plugged = power;
         if (!power) {
             present = 0;
@@ -207,17 +205,22 @@ struct Tb710fuChargerWake {
 
 // How long the dark wake is kept for the charger handshake.
 struct Tb710fuChargerHold {
-    enum End : uint32_t { None, Timeout, Unplugged, UserWake, SwitchedOff, Slept };
+    enum End : uint32_t { None, Timeout, Unplugged, FullWake, SwitchedOff, Slept };
     static constexpr uint64_t kHoldNs = 90000000000ull, kUnpluggedNs = 3000000000ull;
-    uint64_t startNs, lostNs;
+    uint64_t startNs, lostNs, limitNs;
 
-    void begin(uint64_t nowNs) { startNs = nowNs; lostNs = 0; }
+    void begin(uint64_t nowNs, uint64_t leftNs)
+    {
+        startNs = nowNs;
+        lostNs = 0;
+        limitNs = leftNs < kHoldNs ? leftNs : kHoldNs;
+    }
 
     End step(bool enabled, int power, uint64_t nowNs)
     {
         if (!enabled) return SwitchedOff;
         if (nowNs < startNs) return None;  // the caller read its clock before begin
-        if (nowNs - startNs >= kHoldNs) return Timeout;
+        if (nowNs - startNs >= limitNs) return Timeout;
         if (power != 0) lostNs = 0;
         else if (!lostNs) lostNs = nowNs;
         else if (nowNs - lostNs >= kUnpluggedNs) return Unplugged;
@@ -226,8 +229,77 @@ struct Tb710fuChargerHold {
 
     static const char *name(uint32_t end)
     {
-        static const char *const names[] = {"none", "timeout", "unplugged", "user-wake", "switched-off", "slept"};
+        static const char *const names[] = {"none", "timeout", "unplugged", "full-wake", "switched-off", "slept"};
         return end < sizeof(names) / sizeof(names[0]) ? names[end] : "?";
+    }
+};
+
+// Charger wakes since the last user wake (power key, cover, double tap): how many, and how long they kept
+// the tablet awake in all, whoever held it. Only a user wake starts a new count.
+struct Tb710fuChargerSession {
+    static constexpr uint32_t kMaxWakes = 2u;
+    static constexpr uint64_t kMaxAwakeNs = 180000000000ull, kAskNs = 60000000000ull;
+    static constexpr uint32_t kCpu = 1u, kGraphics = 2u;  // kIOPMSystemCapability*
+    enum Action { Stay, Ask, Blocked };
+    uint32_t wakes, dark;  // dark: woken by a charger, no full wake yet
+    uint32_t coverClosed;  // the cover was closed at some point of this dark wake
+    uint64_t spentNs, sinceNs, askedNs;
+
+    void reset() { wakes = 0; spentNs = 0; }
+    bool canWake() const { return wakes < kMaxWakes && spentNs < kMaxAwakeNs; }
+
+    // In the sleep wait.
+    void start(bool closed)
+    {
+        ++wakes;
+        coverClosed = closed;
+        askedNs = 0;
+        __atomic_store_n(&sinceNs, 0ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&dark, 1u, __ATOMIC_RELEASE);
+    }
+    bool isDark() const { return __atomic_load_n(&dark, __ATOMIC_ACQUIRE) != 0u; }
+    uint64_t awakeNs(uint64_t nowNs) const
+    {
+        const uint64_t since = __atomic_load_n(&sinceNs, __ATOMIC_ACQUIRE);
+        return spentNs + (since && nowNs > since ? nowNs - since : 0u);
+    }
+    uint64_t leftNs() const { return spentNs < kMaxAwakeNs ? kMaxAwakeNs - spentNs : 0u; }
+
+    // The cover opened in this dark wake, whether or not the key thread has seen it.
+    bool coverOpened(bool pinClosed) const { return isDark() && coverClosed && !pinClosed; }
+    // Whether the next sleep wait must watch for an open cover: a missed opening then ends it at once.
+    bool watchCover(bool pinClosed) const { return pinClosed || coverOpened(pinClosed); }
+
+    // Past the cap with nothing of ours holding the system up. Another CPU assertion refuses every sleep
+    // request, so it is left alone; without one the root domain may have dropped a cancelled sleep.
+    Action pastCap(bool ownHold, bool otherHold, bool user, uint64_t nowNs)
+    {
+        if (!isDark() || awakeNs(nowNs) < kMaxAwakeNs || ownHold || user) return Stay;
+        if (otherHold) return Blocked;
+        if (askedNs && nowNs - askedNs < kAskNs) return Stay;
+        askedNs = nowNs;
+        return Ask;
+    }
+
+    // A capability change about to happen. Io: endHold(End), quiesce(panelOff), slept().
+    // Returns whether the system is waking from sleep.
+    template <class Io> bool change(Io &io, uint32_t from, uint32_t to, bool pinClosed, uint64_t nowNs)
+    {
+        if ((from & kCpu) && !(to & kCpu)) {
+            io.endHold(Tb710fuChargerHold::Slept);
+            const uint64_t total = awakeNs(nowNs);
+            __atomic_store_n(&sinceNs, 0ull, __ATOMIC_RELEASE);  // first: the key thread must not count twice
+            spentNs = total;
+            // General clients get no WillSleep when a dark wake goes back to sleep.
+            if (isDark()) io.quiesce(!coverOpened(pinClosed));
+            io.slept();
+            return false;
+        }
+        const bool waking = !(from & kCpu) && (to & kCpu);
+        if (waking && isDark()) __atomic_store_n(&sinceNs, nowNs, __ATOMIC_RELEASE);
+        if (!(from & kGraphics) && (to & kGraphics) && __atomic_exchange_n(&dark, 0u, __ATOMIC_ACQ_REL))
+            io.endHold(Tb710fuChargerHold::FullWake);
+        return waking;
     }
 };
 

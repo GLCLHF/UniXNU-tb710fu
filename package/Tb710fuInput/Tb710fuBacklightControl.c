@@ -195,7 +195,7 @@ static int charger_wake_sysctl SYSCTL_HANDLER_ARGS
     (void)oidp;
     (void)arg1;
     (void)arg2;
-    char text[384] = {0};
+    char text[512] = {0};
     return power_text_out(req, text, tb710fu_charger_wake_text(text, sizeof(text)), sizeof(text));
 }
 
