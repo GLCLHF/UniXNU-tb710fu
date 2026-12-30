@@ -102,6 +102,7 @@ int main(void) {
   nw_scan_narrow_begin(&n, 1, 0, three, 3); nw_scan_narrow_share(&n, NULL); assert(n.widen);
   assert(nw_scan_narrow_finish(&n, 1, 1, 1, 100, 0) == NW_SCAN_FOLLOW_UP && n.full_owed && !n.missed_wake); /* widened, not missed */
   reset(); nw_scan_narrow_share(&n, &home); assert(!n.widen);
+  reset(); assert(nw_scan_narrow_arm(&n, &home, 1, marker)); nw_scan_narrow_refused(&n); assert(!n.armed && !nw_scan_narrow_arm(&n, &home, 1, marker));
   puts("PASS: narrow scan marker, stale list, supplicant scan, connected, switch, fallback and shared requests");
   return 0;
 }

@@ -292,6 +292,18 @@ static void event(unsigned operation, int result, const struct nw_control_view *
     scan_waiting = false; if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE; lx_shared_spin_unlock(&boundary_lock);
     if (nw_events.scan_done) nw_events.scan_done(); return;
   }
+  if (operation == NW_CONTROL_SCAN) {
+    /* Refused, so no SCAN_DONE follows. A request still queued here is not the refused one. */
+    lx_shared_spin_lock(&boundary_lock);
+    const bool answer = scan_waiting && ui.operation != NW_CONTROL_SCAN_REQUEST;
+    if (answer) {
+      nw_scan_narrow_refused(&narrow); scan_waiting = false;
+      if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
+    }
+    lx_shared_spin_unlock(&boundary_lock);
+    if (answer && nw_events.scan_done) nw_events.scan_done();
+    return;
+  }
   lx_shared_spin_lock(&boundary_lock);
   if (radio.transition || ui.operation == NW_CONTROL_JOIN_REQUEST || ui.operation == NW_CONTROL_DISCONNECT_REQUEST) {
     lx_shared_spin_unlock(&boundary_lock); return;

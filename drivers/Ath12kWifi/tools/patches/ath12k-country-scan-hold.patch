@@ -1,0 +1,26 @@
+--- a/mac.c
++++ b/mac.c
+@@ -10102,6 +10102,13 @@
+ 	if (ath12k_mac_vif_ap_active_any(ar->ab))
+ 		goto fin;
+ 
++	{
++		extern bool nw_wmi_country_due(void);
++
++		if (!nw_wmi_country_due())
++			goto fin;
++	}
++
+ 	arg.vdev_id = vdev_id;
+ 	arg.start_interval_msec = 0;
+ 	arg.scan_period_msec = ATH12K_SCAN_11D_INTERVAL;
+@@ -10114,6 +10121,9 @@
+ 		ath12k_warn(ar->ab, "failed to start 11d scan vdev %d ret: %d\n",
+ 			    vdev_id, ret);
+ 	} else {
++		extern void nw_wmi_country_sent(void);
++
++		nw_wmi_country_sent();
+ 		ar->vdev_id_11d_scan = vdev_id;
+ 		if (ar->state_11d == ATH12K_11D_PREPARING)
+ 			ar->state_11d = ATH12K_11D_RUNNING;

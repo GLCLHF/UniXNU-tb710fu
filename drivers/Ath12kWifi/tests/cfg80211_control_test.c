@@ -91,6 +91,7 @@ void cfg80211_put_bss(struct wiphy *wiphy, struct cfg80211_bss *value) {
 }
 static struct nw_scan_sync sync_state;
 static unsigned submissions[2], scan_calls, resets;
+static int scan_result; static unsigned refusals; static int refusal;
 static bool fail_next_second;
 static int mock_submit(void *context, unsigned radio) {
   assert(context == &rdev->wiphy && radio < 2);
@@ -106,7 +107,9 @@ static void mock_reset(void) { resets++; nw_scan_reset(&sync_state); }
 int cfg80211_scan(struct cfg80211_registered_device *device) {
   locked(); assert(device == rdev && rdev->scan_req && rdev->scan_req->req.n_channels);
   scan_calls++;
-  return 0;
+  /* The check rdev_scan makes before it calls the driver. */
+  if (!rdev->scan_req->req.n_ssids && rdev->scan_req->req.ssids) return -EINVAL;
+  return scan_result;
 }
 static int add_key(struct wiphy *wiphy, struct net_device *dev, int link, u8 index, bool pairwise,
   const u8 *address, struct key_params *key) {
@@ -132,7 +135,7 @@ static int send_message(void *context, uint64_t session, const void *bytes, size
   return NW_CONTROL_SEND_OK;
 }
 static void wake(void *context) { (void)context; }
-static void observe(unsigned operation, int status, const struct nw_control_view *view) { (void)operation; (void)status; (void)view; observed++; }
+static void observe(unsigned operation, int status, const struct nw_control_view *view) { (void)view; observed++; if (operation == NW_CONTROL_SCAN) { refusals++; refusal = status; } }
 static int copy(void *source, void *target, size_t length) { memcpy(target, source, length); return 0; }
 static u8 request_bytes[8192]; static struct nw_control_builder request;
 static uint64_t socket_owner; static unsigned sequence;
@@ -341,6 +344,11 @@ int main(void) {
   assert(run_scan(5785) == NW_CONTROL_OK); finish_scan(dev, 5785, 0, true);
   assert(submissions[0] == 2 && submissions[1] == 3 && resets == 1);
   menu_scans(dev);
+  begin(NW_CONTROL_SCAN); assert(exchange() == NW_CONTROL_OK && !rdev->scan_req->req.ssids); /* no list at all */
+  unsigned refused = refusals; assert(run_scan(5180) == NW_CONTROL_BUSY && refusals == refused); end_scan(dev, 2, 0);
+  scan_result = -EIO; assert(run_scan(5180) == NW_CONTROL_DRIVER_FAILED && !rdev->scan_req);
+  assert(refusals == refused + 1 && refusal == -EIO); scan_result = 0;
+  puts("PASS passive and empty scans reach the driver; a refused scan is reported, a busy one is not");
   begin(NW_CONTROL_SET_PORT); nw_control_reply_state(&request, previous, 0);
   nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1); assert(exchange() == NW_CONTROL_STALE && ports == 1);
   assert(!nw_cfg80211_set_power(0) && stops == 2 && !netif_running(dev));

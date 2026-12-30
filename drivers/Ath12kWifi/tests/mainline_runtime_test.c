@@ -540,6 +540,22 @@ static void limited_menu_scan(struct net_device *dev) {
   nw_wifi_control_detach(session); nw_wifi_control_poll(); lx_pump();
   puts("PASS: limited menu scan, preserved cache ages, follow-up, stale markers, join, switch and connected state");
 }
+/* A refused scan has no SCAN_DONE: the waiting caller is answered at once. */
+static void refused_scan(void) {
+  struct nw_control_view view = {0};
+  struct nw_wifi_events callbacks = {.scan_done = scan_completed}; nw_wifi_set_events(&callbacks);
+  radio_cycle(); memzero_explicit(&ui, sizeof(ui)); scan_waiting = false;
+  unsigned before = scan_completions; const unsigned scans = nw_wifi_stats.scans;
+  event(NW_CONTROL_SCAN, -EINVAL, &view); assert(scan_completions == before);  /* nobody waits */
+  assert(!nw_wifi_menu_scan(NULL, 0) && scan_waiting && ui.operation == NW_CONTROL_SCAN_REQUEST);
+  event(NW_CONTROL_SCAN, -EINVAL, &view); assert(scan_waiting && scan_completions == before); /* still queued */
+  memzero_explicit(&ui, sizeof(ui)); status.state = NW_STA_SCANNING; bss_count = 1;
+  event(NW_CONTROL_SCAN, -EINVAL, &view);
+  assert(!scan_waiting && scan_completions == before + 1 && status.state == NW_STA_IDLE && bss_count == 1 && nw_wifi_stats.scans == scans);
+  ticks += SCAN_DEADLINE_MS + 1; nw_mainline_run(); assert(scan_completions == before + 1); /* no second answer */
+  assert(!nw_wifi_menu_scan(NULL, 0)); memzero_explicit(&ui, sizeof(ui)); scan_waiting = false; bss_count = 0;
+  puts("PASS: a refused scan answers its caller at once");
+}
 static void connected_menu_scan(void) {
   struct nw_control_view done = {0};
   struct nw_wifi_events callbacks = {.scan_done = scan_completed};
@@ -647,6 +663,7 @@ int main(void) {
   passive_bss_lookup(dev, &channels[1]);
   supplicant_ownership();
   limited_menu_scan(dev);
+  refused_scan();
   connected_menu_scan();
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
   lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();

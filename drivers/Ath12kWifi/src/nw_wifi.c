@@ -13,6 +13,7 @@
 #include "nw_control_endpoint.h"
 #include "nw_cfg80211_control.h"
 #include "nw_scan_policy.h"
+#include "nw_country_policy.h"
 #include "reg.h"
 #include "wmi.h"
 #include "pci.h"
@@ -29,6 +30,8 @@ extern unsigned int ath12k_debug_mask;
 struct nw_wifi_stats nw_wifi_stats;
 static struct ieee80211_hw *g_hw;
 static struct nw_scan_sync channel_sync;
+static struct nw_country_policy country;
+static int country_hold; /* kern.tb710fu_wifi_country_hold */
 
 /* These callbacks also run under the ath12k data lock. Never allocate,
  * print or take a second lock in the scan event and management RX paths. */
@@ -73,6 +76,21 @@ void nw_wmi_scan_result(unsigned radio, const u32 *mhz, unsigned count, int resu
          radio, count, info.band5, info.ch157, result, count_one(&nw_wifi_stats.attempts));
 }
 
+/* Called by ath12k_mac_11d_scan_start. Without the country scan the firmware
+ * keeps the country it already uses. */
+bool nw_wmi_country_due(void) {
+  const bool due = nw_country_due(&country, nw_wifi_country_hold_get(), lx_now_ms(), lx_boottime_ns() / 1000000ULL);
+  if (!due) lx_log(6, "wifi: country scan held back");
+  return due;
+}
+void nw_wmi_country_sent(void) {
+  nw_country_sent(&country, lx_boottime_ns() / 1000000ULL);
+  lx_log(6, "wifi: country scan started");
+}
+void nw_wifi_country_hold_set(int enabled) { __atomic_store_n(&country_hold, enabled != 0, __ATOMIC_RELEASE); }
+int nw_wifi_country_hold_get(void) { return __atomic_load_n(&country_hold, __ATOMIC_ACQUIRE); }
+void nw_wifi_country_stats_get(uint32_t *sent, uint32_t *held) { *sent = country.sent; *held = country.held; }
+
 static void reset_channel_sync(void) {
   nw_scan_reset(&channel_sync);
 }
@@ -101,6 +119,7 @@ static int sync_radio_channels(struct wiphy *wiphy) {
 
 void nw_wifi_hw_ready(struct ieee80211_hw *hw) {
   g_hw = hw;
+  memset(&country, 0, sizeof(country));
   reset_channel_sync();
   nw_cfg80211_set_reg_hooks(sync_radio_channels, reset_channel_sync);
 }

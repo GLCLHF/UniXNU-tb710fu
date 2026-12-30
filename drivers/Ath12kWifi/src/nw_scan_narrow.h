@@ -27,6 +27,8 @@ struct nw_scan_narrow {
 };
 
 static inline void nw_scan_narrow_disarm(struct nw_scan_narrow *n) { n->armed = 0; }
+/* The driver refused the scan of the pending request: the next one is full. */
+static inline void nw_scan_narrow_refused(struct nw_scan_narrow *n) { n->armed = 0; if (n->enabled) n->full_owed = 1; }
 static inline void nw_scan_narrow_radio_off(struct nw_scan_narrow *n) { n->armed = n->running = n->missed_wake = 0; }
 /* How late after the request a full scan can start and meet the deadline. */
 static inline uint32_t nw_scan_narrow_latest(const struct nw_scan_narrow *n) {
