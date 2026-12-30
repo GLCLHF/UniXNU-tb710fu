@@ -1631,6 +1631,7 @@ static uint32_t gFirmwareServices;  // nw_wifi_sleep_services() at READY
 static tb710fu_wifi_sleep gSleep;
 static uint64_t gSleepLead;         // boot clock minus awake clock when the link was kept
 static bool gSleepTimed;            // gSleepLead is set; it spans sleeps whose wake was not seen
+static uint64_t gSleepProbeAt;      // when to ask the access point after a wake
 static uint64_t gSleepCheckAt;      // when to look at a kept link again after a wake
 static uint32_t gSleepFrames, gSleptMs;
 
@@ -1770,7 +1771,7 @@ int stageAth12k(uint32_t mode)
         if (action == kWifiSleepKeep) {
             if (!gSleepTimed) { gSleepLead = wifiSleepLead(); gSleepFrames = nw_wifi_stats.frames; }
             gSleepTimed = true;
-            gSleepCheckAt = 0;
+            gSleepProbeAt = gSleepCheckAt = 0;
             printf("TB710FU Wifi: standby link kept generation=%u\n", request);
             __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
         } else if (action == kWifiSleepWoke) {
@@ -1781,8 +1782,9 @@ int stageAth12k(uint32_t mode)
                    (unsigned long long)slept, wifiLinkUp(), nw_wifi_stats.frames - gSleepFrames);
             gSleepTimed = false;
             if (tb710fu_wifi_sleep_trusted(slept, __atomic_load_n(&gSleepKeep, __ATOMIC_ACQUIRE))) {
-                // The AP may have dropped us unnoticed: ask it now, look at the result later.
-                nw_wifi_link_probe();
+                // The AP may have dropped us unnoticed. Ask once the backlog is
+                // handled: one lost frame ends the link.
+                gSleepProbeAt = pNow() + 1000ull;
                 gSleepCheckAt = pNow() + 10000ull;
             } else {
                 sheng_wifi_system_power(false);
@@ -1791,7 +1793,7 @@ int stageAth12k(uint32_t mode)
             }
         } else if (action == kWifiSleepPark) {
             gSleepTimed = false;
-            gSleepCheckAt = 0;
+            gSleepProbeAt = gSleepCheckAt = 0;
             sheng_wifi_system_power(false);
             printf("TB710FU Wifi: standby radio parked generation=%u\n", request);
             __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
@@ -1828,10 +1830,15 @@ int stageAth12k(uint32_t mode)
          * no-op until the first scan has been armed, and it disarms itself as
          * soon as the station associates or userspace takes the channel. */
         (void)wifiScanRetryDue(now);
+        if (gSleepProbeAt && now >= gSleepProbeAt) {
+            gSleepProbeAt = 0;
+            nw_wifi_link_probe();
+        }
         if (gSleepCheckAt && now >= gSleepCheckAt) {
             gSleepCheckAt = 0;
             const bool up = wifiLinkUp();
             if (!up) ++gSleep.lost;
+            else nw_wifi_link_probe();  // a scan may have suppressed the first one
             printf("TB710FU Wifi: standby link 10 s after wake up=%d frames=%u\n", up, nw_wifi_stats.frames - gSleepFrames);
         }
         if (now >= nextReport) {
