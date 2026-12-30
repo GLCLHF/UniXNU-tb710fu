@@ -243,6 +243,7 @@ struct Tb710fuChargerSession {
     enum Action { Stay, Ask, Blocked };
     uint32_t wakes, dark;  // dark: woken by a charger, no full wake yet
     uint32_t coverClosed;  // the cover was closed at some point of this dark wake
+    uint32_t userAsked;    // power key, cover or double tap in this dark wake, and not switched off again
     uint64_t spentNs, sinceNs, askedNs;
 
     void reset() { wakes = 0; spentNs = 0; }
@@ -254,6 +255,7 @@ struct Tb710fuChargerSession {
         ++wakes;
         coverClosed = closed;
         askedNs = 0;
+        __atomic_store_n(&userAsked, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&sinceNs, 0ull, __ATOMIC_RELAXED);
         __atomic_store_n(&dark, 1u, __ATOMIC_RELEASE);
     }
@@ -265,17 +267,23 @@ struct Tb710fuChargerSession {
     }
     uint64_t leftNs() const { return spentNs < kMaxAwakeNs ? kMaxAwakeNs - spentNs : 0u; }
 
+    void userWake() { if (isDark()) __atomic_store_n(&userAsked, 1u, __ATOMIC_RELEASE); }
+    void userOff() { __atomic_store_n(&userAsked, 0u, __ATOMIC_RELEASE); }
+    // The user wants the tablet on but the full wake has not come: the panel stays on, and if the system
+    // sleeps all the same, that sleep ends at once.
+    bool userWaiting() const { return isDark() && __atomic_load_n(&userAsked, __ATOMIC_ACQUIRE) != 0u; }
+
     // The cover opened in this dark wake, whether or not the key thread has seen it.
     bool coverOpened(bool pinClosed) const { return isDark() && coverClosed && !pinClosed; }
     // Whether the next sleep wait must watch for an open cover: a missed opening then ends it at once.
     bool watchCover(bool pinClosed) const { return pinClosed || coverOpened(pinClosed); }
 
     // Past the cap with nothing of ours holding the system up. Another CPU assertion refuses every sleep
-    // request, so it is left alone; without one the root domain may have dropped a cancelled sleep.
-    Action pastCap(bool ownHold, bool otherHold, bool user, uint64_t nowNs)
+    // request, except during a thermal warning (hot); without one the root domain may have dropped a cancelled sleep.
+    Action pastCap(bool ownHold, bool otherHold, bool hot, bool user, uint64_t nowNs)
     {
         if (!isDark() || awakeNs(nowNs) < kMaxAwakeNs || ownHold || user) return Stay;
-        if (otherHold) return Blocked;
+        if (otherHold && !hot) return Blocked;
         if (askedNs && nowNs - askedNs < kAskNs) return Stay;
         askedNs = nowNs;
         return Ask;
@@ -291,7 +299,7 @@ struct Tb710fuChargerSession {
             __atomic_store_n(&sinceNs, 0ull, __ATOMIC_RELEASE);  // first: the key thread must not count twice
             spentNs = total;
             // General clients get no WillSleep when a dark wake goes back to sleep.
-            if (isDark()) io.quiesce(!coverOpened(pinClosed));
+            if (isDark()) io.quiesce(!coverOpened(pinClosed) && !userWaiting());
             io.slept();
             return false;
         }

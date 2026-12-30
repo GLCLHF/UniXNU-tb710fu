@@ -2407,6 +2407,7 @@ uint32_t gKeyResume;
 uint32_t gWakeByPower;
 uint32_t gWakeByCover;
 bool gStandbyCoverClosed;
+bool gStandbyUserWaiting;           // sleep wait only
 uint32_t gStandbyCoverOpenCnt;
 
 // kern.tb710fu_wake_on_charger. At 0 the Type-C block is never read.
@@ -2442,6 +2443,7 @@ bool coverPinClosed()
 void noteUserWake()
 {
     __atomic_store_n(&gChargerUser, 1u, __ATOMIC_RELEASE);
+    gCharger.userWake();
     __atomic_store_n(&tb710fu_panel_hold, 0u, __ATOMIC_RELEASE);
 }
 
@@ -2494,15 +2496,27 @@ void checkCharger(uint64_t now)
                      __ATOMIC_RELEASE);
 }
 
+// The root domain keeps its thermal warning flag private but publishes the level it is derived from (setThermalState).
+bool thermalWarning(::IOPMrootDomain *root)
+{
+    OSObject *status = root->copyProperty(kIOPMRootDomainPowerStatusKey);
+    const auto *levels = OSDynamicCast(OSDictionary, status);
+    const auto *level = levels ? OSDynamicCast(OSNumber, levels->getObject(kIOPMThermalLevelWarningKey)) : nullptr;
+    const uint32_t value = level ? level->unsigned32BitValue() : (uint32_t)kIOPMThermalLevelUnknown;
+    OSSafeReleaseNULL(status);
+    return value == kIOPMThermalLevelWarning || value == kIOPMThermalLevelTrap;
+}
+
 // Key thread, once a second. The hold alone does not bound the wake: powerd or a driver may keep it up.
 void checkChargerCap(uint64_t now, bool coverSettling)
 {
     auto *root = ::IOService::getPMRootDomain();
     if (!root || !gCharger.isDark()) return;
-    const bool user = __atomic_load_n(&gChargerUser, __ATOMIC_ACQUIRE) || coverSettling ||
+    const bool user = gCharger.userWaiting() || coverSettling ||
                       gCharger.coverOpened(coverPinClosed()) || __atomic_load_n(&gNoSleepEnabled, __ATOMIC_ACQUIRE);
     const bool other = root->getPMAssertionLevel(kIOPMDriverAssertionCPUBit) == kIOPMDriverAssertionLevelOn;
-    const auto action = gCharger.pastCap(__atomic_load_n(&gChargerAssertion, __ATOMIC_ACQUIRE) != 0u, other, user, now);
+    const auto action = gCharger.pastCap(__atomic_load_n(&gChargerAssertion, __ATOMIC_ACQUIRE) != 0u, other,
+                                         other && thermalWarning(root), user, now);
     if (action == Tb710fuChargerSession::Blocked) {
         __atomic_add_fetch(&gChargerBlockedS, 1u, __ATOMIC_RELAXED);
     } else if (action == Tb710fuChargerSession::Ask) {
@@ -2515,6 +2529,9 @@ void checkChargerCap(uint64_t now, bool coverSettling)
 void prepareStandby()
 {
     gWakeFilter = {};
+    // A key that is down when a charger's dark wake ends is a new press, not the one that started the sleep.
+    gWakeFilter.released = gCharger.isDark();
+    gStandbyUserWaiting = gCharger.userWaiting();
     const bool user = __atomic_exchange_n(&gChargerUser, 0u, __ATOMIC_ACQ_REL) || gWakeByPower || gWakeByCover;
     gStandbyCoverClosed = gCoverPin.va != 0u && gCharger.watchCover(coverPinClosed());
     if (user) gCharger.reset();
@@ -2641,6 +2658,11 @@ int checkStandbyPower(uint32_t intid)
         return 0;
     }
     if (intid != 27u) return 0; // ArmCpu virtual timer PPI
+    if (gStandbyUserWaiting) {
+        gStandbyUserWaiting = false;
+        __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
+        return 1;
+    }
     if (gStandbyCoverClosed && gCoverPin.va != 0u) {
         if ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) != 0u) {
             if (++gStandbyCoverOpenCnt >= 2u) {
@@ -2996,6 +3018,7 @@ void keys_loop(void)
             if (!tb710fu_backlight_is_off()) {
                 const bool noSleep = __atomic_load_n(&gNoSleepEnabled, __ATOMIC_ACQUIRE) != 0;
                 TB710FU_LOG("keys: power short-press -> backlight OFF (no_sleep=%u)\n", noSleep ? 1u : 0u);
+                gCharger.userOff();
                 if (tb710fu_backlight_power(false)) {
                     __atomic_add_fetch(&gKeySleeps, 1u, __ATOMIC_RELAXED);
                     if (!noSleep && __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_ACQUIRE)) {
@@ -3131,6 +3154,7 @@ void keys_loop(void)
                     if (prevClosed >= 0) {
                         if (rawClosed) {
                             if (gCharger.isDark()) gCharger.coverClosed = 1u;
+                            gCharger.userOff();
                             pwrSleepDeadlineNs = 0u;
                             wakePromoteRetryNs = 0u;
                             wakePromoteReason = nullptr;
@@ -3845,7 +3869,7 @@ extern "C" uint32_t tb710fu_standby_select(void)
                         (tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u;
     const bool interrupt = __atomic_load_n(&gSleepDeepMode, __ATOMIC_ACQUIRE) != 0 &&
                            __atomic_load_n(&gKeyIrqState, __ATOMIC_ACQUIRE) == kKeyIrqArmed &&
-                           !gCharger.coverOpened(closed) &&  // that edge is gone; the poll reads the level
+                           !gCharger.isDark() &&  // a cover or key edge of that dark wake is gone; the poll reads levels
                            (!closed || gCoverIrqState == kKeyIrqArmed);
     gStandbyBoard.wake_spi_count = !interrupt ? 0u : closed ? 2u : 1u;
     return interrupt ? __atomic_load_n(&gSleepDeepWakeS, __ATOMIC_ACQUIRE) : 0u;

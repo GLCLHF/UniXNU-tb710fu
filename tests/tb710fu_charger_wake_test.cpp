@@ -57,13 +57,22 @@ static void cap()
     Io io;
     c.start(true);
     c.change(io, kSleep, kDark, true, 100 * s);
-    assert(c.pastCap(false, false, false, 279 * s) == Session::Stay);
-    assert(c.pastCap(true, false, false, 280 * s) == Session::Stay);
-    assert(c.pastCap(false, false, true, 280 * s) == Session::Stay);
-    assert(c.pastCap(false, true, false, 280 * s) == Session::Blocked);
-    assert(c.pastCap(false, false, false, 281 * s) == Session::Ask);
-    assert(c.pastCap(false, false, false, 340 * s) == Session::Stay);
-    assert(c.pastCap(false, false, false, 341 * s) == Session::Ask);
+    assert(c.pastCap(false, false, false, false, 279 * s) == Session::Stay);
+    assert(c.pastCap(true, false, false, false, 280 * s) == Session::Stay);
+    assert(c.pastCap(false, false, false, true, 280 * s) == Session::Stay);
+    assert(c.pastCap(false, true, false, false, 280 * s) == Session::Blocked);
+    // Another assertion does not block a sleep request during a thermal warning; the user still does.
+    assert(c.pastCap(false, true, true, true, 280 * s) == Session::Stay);
+    {
+        Session hot = c;
+        assert(hot.pastCap(false, true, true, false, 280 * s) == Session::Ask);
+        assert(hot.pastCap(false, true, true, false, 339 * s) == Session::Stay);
+        assert(hot.pastCap(false, true, true, false, 340 * s) == Session::Ask);
+        assert(hot.pastCap(true, true, true, false, 900 * s) == Session::Stay);
+    }
+    assert(c.pastCap(false, false, false, false, 281 * s) == Session::Ask);
+    assert(c.pastCap(false, false, false, false, 340 * s) == Session::Stay);
+    assert(c.pastCap(false, false, false, false, 341 * s) == Session::Ask);
     // Kept up for an hour by someone else: no further charger wake until the user wakes the tablet.
     c.change(io, kDark, kSleep, true, 3700 * s);
     assert(c.spentNs == 3600 * s && c.leftNs() == 0 && !c.canWake());
@@ -73,8 +82,8 @@ static void cap()
     c.start(true); c.change(io, kSleep, kDark, true, 4000 * s); c.change(io, kDark, kSleep, true, 4150 * s);
     assert(c.canWake() && c.leftNs() == 30 * s);
     c.start(true); c.change(io, kSleep, kDark, true, 4200 * s);
-    assert(c.pastCap(false, false, false, 4229 * s) == Session::Stay);
-    assert(c.pastCap(false, false, false, 4230 * s) == Session::Ask);
+    assert(c.pastCap(false, false, false, false, 4229 * s) == Session::Stay);
+    assert(c.pastCap(false, false, false, false, 4230 * s) == Session::Ask);
 }
 
 static void cover()
@@ -98,6 +107,44 @@ static void cover()
     // No charger wake: only the pin decides.
     c.dark = 0;
     assert(!c.watchCover(false) && c.watchCover(true));
+}
+
+// A power key press or double tap while the dark wake ends.
+static void user()
+{
+    Session c{};
+    Io io;
+    c.userWake();  // awake: nothing to wait for, so the next sleep is not ended
+    assert(!c.userWaiting());
+    c.start(true);
+    c.change(io, kSleep, kDark, true, 10 * s);
+    assert(!c.userWaiting());
+    c.userWake();
+    c.change(io, kDark, kSleep, true, 100 * s);
+    assert(io.quiesced == 1 && io.panelOff == 0 && c.userWaiting());
+    // It comes after the panel went off, before the sleep wait.
+    c.start(true);
+    assert(!c.userWaiting());
+    c.change(io, kDark, kSleep, true, 200 * s);
+    assert(io.panelOff == 1);
+    c.userWake();
+    assert(c.userWaiting());
+    // Switched off again by the key or the cover: sleep as usual.
+    c.start(true);
+    c.userWake();
+    c.userOff();
+    c.change(io, kDark, kSleep, true, 300 * s);
+    assert(io.panelOff == 2 && !c.userWaiting());
+    // The full wake came: a later sleep is an ordinary one.
+    c.start(true);
+    c.userWake();
+    c.change(io, kDark, kFull, true, 400 * s);
+    assert(!c.userWaiting());
+    // A key held when the dark wake ends counts; the one that started an ordinary sleep does not.
+    Tb710fuWakeFilter held{}, ordinary{};
+    held.released = true;
+    assert(!held.sample(true, true) && held.sample(true, true));
+    assert(!ordinary.sample(true, true) && !ordinary.sample(true, true));
 }
 
 // VBUS drops for 3 s every 210 s for 8 hours, as the driver runs it: begin, sample, wake, 90 s, sleep.
@@ -211,6 +258,7 @@ int main()
     capability();
     cap();
     cover();
+    user();
     flapping();
     std::puts("PASS charger wake edge, rate limit, trust and hold");
 }
