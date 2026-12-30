@@ -212,13 +212,16 @@ void tb710fu_battmgr_snapshot(const Tb710fuBattmgr *b, Tb710fuBatterySnapshot *s
     s->external_known = HAS(BmUsbOnline);
     s->status_known = HAS(BmStatus);
     s->external = HAS(BmUsbOnline) && V(BmUsbOnline) != 0;
-    s->power_fresh = (b->valid >> BmUsbOnline) & (b->valid >> BmStatus) & 1u;
+    const uint32_t cutoff = 1u << BmUsbOnline | 1u << BmStatus | 1u << BmVoltage | 1u << BmCurrent;
+    s->at_cutoff = (b->valid & cutoff) == cutoff && !s->external && status == 2 && V(BmVoltage) > 0 &&
+        V(BmVoltage) <= TB710FU_CUTOFF_MV * 1000 && V(BmCurrent) >= TB710FU_CUTOFF_MIN_MA * 1000;
     const int percent = s->charge_known ? (int)(((int64_t)V(BmCapacity) + 50) / 100) : -1;
     s->percent = percent > 100 ? 100 : percent;
     s->input_suspended = -1;
     s->charging = s->external && status == 1 && (!HAS(BmCurrent) || V(BmCurrent) <= 0);
     s->fully_charged = s->external && (status == 4 || s->percent == 100);
-    s->critical = s->charge_known && s->present && s->external_known && !s->external && s->percent <= 2;
+    s->critical = s->charge_known && s->present && s->external_known && !s->external &&
+        s->percent <= TB710FU_CRITICAL_PERCENT;
     s->voltage_mv = HAS(BmVoltage) ? V(BmVoltage) / 1000 : 0;
     s->current_ma = HAS(BmCurrent) ? -(V(BmCurrent) / 1000) : 0;
     /* -40 to 90 C; the firmware answers a fixed out-of-range value when it has no reading */
@@ -264,27 +267,33 @@ void tb710fu_battmgr_keep_charge(Tb710fuChargeKeeper *k, Tb710fuBatterySnapshot 
     } else if (k->present_known) {
         s->present = k->present;
     }
-    if (s->external) k->critical = 0;
+    if (s->external) k->critical = k->cutoff_seen = k->cutoff = 0;
     if (s->charge_known) {
         k->known = 1;
         k->percent = s->percent;
         k->critical = s->critical;
-        k->misses = 0;
-        k->read_s = now_s;
+        k->cutoff_seen = k->cutoff = 0;
         return;
     }
     if (!k->known) return;
-    if (k->misses < UINT32_MAX) k->misses++;
-    const int full = s->fully_charged;  /* without a reading this is the charger's own "full" */
-    s->charge_known = 1;
-    s->percent = k->percent;
-    s->critical = k->critical && s->present && s->external_known && !s->external;
-    if (k->misses < TB710FU_CHARGE_HOLD_MISSES || now_s - k->read_s <= TB710FU_CHARGE_HOLD_S) {
-        s->charge_state = BmChargeHeld;
-        s->fully_charged = full || (s->external && s->percent == 100);
-        return;
+    if (!s->at_cutoff) {
+        k->cutoff_seen = 0;
+    } else if (!k->cutoff_seen) {
+        k->cutoff_seen = 1;
+        k->cutoff_s = now_s;
+    } else if (now_s - k->cutoff_s >= TB710FU_CUTOFF_CONFIRM_S) {
+        k->cutoff = 1;
     }
-    s->charge_state = BmChargeExpired;
-    if (!(s->power_fresh && (s->charging || full)) && s->percent > TB710FU_CHARGE_EXPIRED_PERCENT)
-        s->percent = TB710FU_CHARGE_EXPIRED_PERCENT;
+    s->charge_known = 1;
+    s->charge_state = k->cutoff ? BmChargeCutoff : BmChargeKept;
+    s->percent = k->percent;
+    int critical = k->critical;
+    if (k->cutoff) {
+        const int low = k->percent <= TB710FU_WARN_PERCENT;
+        const int most = low ? TB710FU_CRITICAL_PERCENT : TB710FU_WARN_PERCENT;
+        if (s->percent > most) s->percent = most;
+        if (low) critical = 1;
+    }
+    s->critical = critical && s->present && s->external_known && !s->external;
+    s->fully_charged = s->fully_charged || (s->external && s->percent == 100);
 }

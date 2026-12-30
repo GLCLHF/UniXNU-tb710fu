@@ -140,6 +140,8 @@ static void test_unknown_capacity(void)
     CHECK(!s.charge_known);
 }
 
+static int cellMv = 3700, cellMa = 900;  /* discharge positive, as the firmware reports it */
+
 /* One cycle in which the DSP answers only the fields in `answered`; the others time out, or fail when error is set.
  * The result is what the driver publishes at now_s. */
 static Tb710fuBatterySnapshot chargeCycle(Tb710fuBattmgr *bm, Tb710fuChargeKeeper *k, uint64_t now_s, int percent,
@@ -152,7 +154,9 @@ static Tb710fuBatterySnapshot chargeCycle(Tb710fuBattmgr *bm, Tb710fuChargeKeepe
         if (!tb710fu_battmgr_next(bm, out)) { CHECK(0 && "cycle stopped"); break; }
         const unsigned field = bm->cursor;
         const uint32_t value = field == BmCapacity ? (uint32_t)(percent * 100) : field == BmUsbOnline ? (uint32_t)online :
-                               field == BmStatus ? (uint32_t)status : field == BmPresent ? 1u : 0u;
+                               field == BmStatus ? (uint32_t)status : field == BmPresent ? 1u :
+                               field == BmVoltage ? (uint32_t)(cellMv * 1000) :
+                               field == BmCurrent ? (uint32_t)(cellMa * 1000) : 0u;
         if (!((answered >> field) & 1u) && !error) { tb710fu_battmgr_timeout(bm); continue; }
         frame(reply, get32(out + 8), get32(out + 16), value, (answered >> field) & 1u ? 0 : 1);
         tb710fu_battmgr_receive(bm, reply, 24);
@@ -170,108 +174,141 @@ static int warns(const Tb710fuBatterySnapshot *s)  /* publishCharge in Tb710fuBa
     return s->present && s->external_known && !s->external && s->charge_known && s->percent <= 10;
 }
 
+static void notify(Tb710fuBattmgr *bm)
+{
+    uint8_t message[16] = {0};
+    message[0] = (uint8_t)TB710FU_BATTMGR_OWNER; message[1] = (uint8_t)(TB710FU_BATTMGR_OWNER >> 8);
+    message[4] = TB710FU_BATTMGR_TYPE_NOTIFY; message[8] = TB710FU_BATTMGR_OP_NOTIFICATION; message[12] = 0x80;
+    CHECK(tb710fu_battmgr_receive(bm, message, 16) == BmNotified);
+}
+
 static void test_charge_kept(void)
 {
     for (int error = 0; error < 2; ++error) {
         Tb710fuBattmgr bm;
         Tb710fuChargeKeeper k = {0};
         Tb710fuBatterySnapshot s;
+        uint64_t t = 1000;  /* awake time: a sleep does not move it */
+        cellMv = 3700;
         tb710fu_battmgr_init(&bm);
-        /* Before the first reading: neither 0 % nor critical, on battery and with everything failing. */
-        s = chargeCycle(&bm, &k, 10, 0, 0, 2, NO_CHARGE, error);
+        /* Before the first reading: neither 0 % nor critical. */
+        s = chargeCycle(&bm, &k, t, 0, 0, 2, NO_CHARGE, error);
         CHECK(!s.charge_known && s.percent == -1 && !s.critical && !warns(&s) && !s.fully_charged);
-        s = chargeCycle(&bm, &k, 70, 0, 0, 2, 0, error);
+        s = chargeCycle(&bm, &k, t += 60, 0, 0, 2, 0, error);
         CHECK(!s.charge_known && s.percent == -1 && !s.critical && !warns(&s));
-        /* A miss on battery, then recovery. */
-        s = chargeCycle(&bm, &k, 100, 57, 0, 2, ALL, error);
+        s = chargeCycle(&bm, &k, t += 60, 57, 0, 2, ALL, error);
         CHECK(s.percent == 57 && s.charge_state == BmChargeFresh);
-        s = chargeCycle(&bm, &k, 160, 0, 0, 2, NO_CHARGE, error);
-        CHECK(s.charge_known && s.percent == 57 && !s.critical && !warns(&s) && s.charge_state == BmChargeHeld);
-        s = chargeCycle(&bm, &k, 220, 56, 0, 2, ALL, error);
-        CHECK(s.percent == 56 && s.charge_state == BmChargeFresh);
-        /* Every field missing: the battery is still installed. */
-        s = chargeCycle(&bm, &k, 280, 0, 0, 0, 0, error);
-        CHECK(s.present && s.percent == 56 && !s.critical);
-        /* Repeated misses on battery: held for 180 s, then at most 10 % with a warning, never critical. */
-        s = chargeCycle(&bm, &k, 400, 0, 0, 2, NO_CHARGE, error);
-        CHECK(s.percent == 56 && !warns(&s));
-        s = chargeCycle(&bm, &k, 401, 0, 0, 2, NO_CHARGE, error);
-        CHECK(s.percent == 10 && s.charge_state == BmChargeExpired && warns(&s) && !s.critical);
-        s = chargeCycle(&bm, &k, 90000, 0, 0, 2, NO_CHARGE, error);
-        CHECK(s.percent == 10 && !s.critical);
-        s = chargeCycle(&bm, &k, 90060, 55, 0, 2, ALL, error);
-        CHECK(s.percent == 55 && !warns(&s));
-        /* A long sleep and one miss: held for that cycle only. */
-        s = chargeCycle(&bm, &k, 120000, 0, 0, 2, NO_CHARGE, error);
-        CHECK(s.percent == 55 && !s.critical);
-        s = chargeCycle(&bm, &k, 120060, 0, 0, 2, NO_CHARGE, error);
-        CHECK(s.percent == 10 && !s.critical);
+        /* A long sleep, then one, two and many missed cycles, with extra cycles from notifications. */
+        for (int miss = 0; miss < 2000; ++miss) {
+            if (miss % 3 == 1) { notify(&bm); t += 2; } else { t += 60; }
+            s = chargeCycle(&bm, &k, t, 0, 0, 2, miss % 5 == 4 ? 0 : NO_CHARGE, error);
+            CHECK(s.present && s.charge_known && s.percent == 57 && !s.critical && !warns(&s));
+            CHECK(s.charge_state == BmChargeKept);
+        }
+        s = chargeCycle(&bm, &k, t += 60, 31, 0, 2, ALL, error);
+        CHECK(s.percent == 31 && s.charge_state == BmChargeFresh && !warns(&s));
+        /* A negative answer is not a reading. */
+        s = chargeCycle(&bm, &k, t += 60, -1, 0, 2, ALL, error);
+        CHECK(s.percent == 31 && !s.critical);
     }
 }
 
-static void test_charge_kept_on_power(void)
+/* The driver publishes nothing while the link is down; the codec starts afresh when it is back. */
+static void test_charge_link_outage(void)
 {
-    Tb710fuBattmgr bm;
-    Tb710fuChargeKeeper k = {0};
-    Tb710fuBatterySnapshot s;
-    tb710fu_battmgr_init(&bm);
-    s = chargeCycle(&bm, &k, 0, 100, 1, 1, ALL, 0);
-    CHECK(s.fully_charged);
-    s = chargeCycle(&bm, &k, 60, 0, 1, 1, NO_CHARGE, 0);
-    CHECK(s.percent == 100 && s.fully_charged && !s.critical);
-    /* Expired while charging: the number stays, but it no longer proves a full battery. */
-    s = chargeCycle(&bm, &k, 300, 0, 1, 1, NO_CHARGE, 0);
-    CHECK(s.percent == 100 && !s.fully_charged && !warns(&s));
-    s = chargeCycle(&bm, &k, 360, 0, 1, 4, NO_CHARGE, 0);
-    CHECK(s.percent == 100 && s.fully_charged);
-    /* A weak port that lets the battery drain, power that is no longer read, and unplugging. */
-    s = chargeCycle(&bm, &k, 420, 0, 1, 2, NO_CHARGE, 0);
-    CHECK(s.percent == 10 && !s.critical);
-    s = chargeCycle(&bm, &k, 430, 0, 1, 1, NO_CHARGE & ~(1 << BmStatus), 0);
-    CHECK(s.percent == 10);  /* the old "discharging" stays */
-    s = chargeCycle(&bm, &k, 440, 0, 1, 1, NO_CHARGE, 0);
-    CHECK(s.percent == 100);
-    s = chargeCycle(&bm, &k, 450, 0, 1, 1, NO_CHARGE & ~(1 << BmStatus), 0);
-    CHECK(s.charging && s.percent == 10);  /* an old "charging" proves nothing */
-    s = chargeCycle(&bm, &k, 480, 0, 1, 1, 0, 0);
-    CHECK(s.external && s.percent == 10 && !s.critical);
-    s = chargeCycle(&bm, &k, 540, 0, 0, 2, NO_CHARGE, 0);
-    CHECK(s.percent == 10 && warns(&s) && !s.critical);
+    for (int online = 0; online < 2; ++online) {
+        const int status = online ? 1 : 2, before = online ? 100 : 80;
+        Tb710fuBattmgr bm;
+        Tb710fuChargeKeeper k = {0};
+        Tb710fuBatterySnapshot s;
+        cellMv = 3700;
+        tb710fu_battmgr_init(&bm);
+        s = chargeCycle(&bm, &k, 100, before, online, status, ALL, 0);
+        CHECK(s.percent == before && s.fully_charged == online);
+        tb710fu_battmgr_init(&bm);
+        s = chargeCycle(&bm, &k, 9000, 0, online, status, NO_CHARGE, 0);
+        CHECK(s.percent == before && s.external == online && s.fully_charged == online && !s.critical && !warns(&s));
+        s = chargeCycle(&bm, &k, 9060, 41, online, status, ALL, 0);
+        CHECK(s.percent == 41 && s.charge_state == BmChargeFresh && !s.fully_charged);
+    }
 }
 
-static void test_charge_really_low(void)
+static void test_charge_cutoff(void)
 {
     Tb710fuBattmgr bm;
     Tb710fuChargeKeeper k = {0};
     Tb710fuBatterySnapshot s;
     tb710fu_battmgr_init(&bm);
+    /* A real fall: warn at 10 %, critical at 2 %, whatever the voltage says. */
     for (int percent = 12; percent >= 0; --percent) {
+        cellMv = percent & 1 ? 3000 : 3700;
         s = chargeCycle(&bm, &k, (uint64_t)(12 - percent) * 60, percent, 0, 2, ALL, 0);
         CHECK(s.percent == percent && warns(&s) == (percent <= 10) && s.critical == (percent <= 2));
     }
-    /* A fall behind a miss is seen with the next reading. */
-    s = chargeCycle(&bm, &k, 1000, 4, 0, 2, ALL, 0);
-    s = chargeCycle(&bm, &k, 1060, 0, 0, 2, NO_CHARGE, 0);
-    CHECK(s.percent == 4 && warns(&s) && !s.critical);
-    s = chargeCycle(&bm, &k, 1120, 2, 0, 2, ALL, 0);
-    CHECK(s.critical);
-    /* A critical level that was read is not cleared by a miss, however long, but by external power. */
-    s = chargeCycle(&bm, &k, 1180, 0, 0, 2, NO_CHARGE, 0);
-    CHECK(s.percent == 2 && s.critical);
-    s = chargeCycle(&bm, &k, 9000, 0, 0, 2, NO_CHARGE, 0);
-    CHECK(s.percent == 2 && s.critical);
-    s = chargeCycle(&bm, &k, 9060, 0, 1, 1, NO_CHARGE, 0);
-    CHECK(!s.critical);
-    s = chargeCycle(&bm, &k, 9120, 0, 0, 2, NO_CHARGE, 0);
+    /* A critical level that was read survives misses; external power ends it. */
+    cellMv = 3700;
+    s = chargeCycle(&bm, &k, 5000, 0, 0, 2, NO_CHARGE, 0);
+    CHECK(s.percent == 0 && s.critical);
+    s = chargeCycle(&bm, &k, 5060, 0, 1, 1, NO_CHARGE, 0);
+    CHECK(!s.critical && !warns(&s));
+    s = chargeCycle(&bm, &k, 5120, 0, 0, 2, NO_CHARGE, 0);
     CHECK(!s.critical && warns(&s));
-    /* A lost link clears the codec, not the last reading. */
-    s = chargeCycle(&bm, &k, 9200, 80, 0, 2, ALL, 0);
-    tb710fu_battmgr_init(&bm);
-    s = chargeCycle(&bm, &k, 9260, 0, 0, 2, NO_CHARGE, 0);
-    CHECK(s.percent == 80 && !s.critical);
-    /* A negative answer is not a reading. */
-    s = chargeCycle(&bm, &k, 9300, -1, 0, 2, ALL, 0);
-    CHECK(s.percent == 80 && !s.critical);
+
+    /* 3 %, then no readings. Above the cut-off nothing changes. */
+    s = chargeCycle(&bm, &k, 6000, 3, 0, 2, ALL, 0);
+    cellMv = 3101;
+    for (int n = 1; n < 100; ++n) {
+        s = chargeCycle(&bm, &k, 6000 + (uint64_t)n * 60, 0, 0, 2, NO_CHARGE, 0);
+        CHECK(s.percent == 3 && warns(&s) && !s.critical);
+    }
+    /* At the cut-off: not on one measurement, nor on two from a notification, nor after a recovery between them. */
+    cellMv = 3100;
+    s = chargeCycle(&bm, &k, 13000, 0, 0, 2, NO_CHARGE, 0);
+    CHECK(s.percent == 3 && !s.critical);
+    notify(&bm);
+    s = chargeCycle(&bm, &k, 13002, 0, 0, 2, NO_CHARGE, 0);
+    CHECK(s.percent == 3 && !s.critical);
+    cellMv = 3300;
+    s = chargeCycle(&bm, &k, 13030, 0, 0, 2, NO_CHARGE, 0);
+    cellMv = 3090;
+    s = chargeCycle(&bm, &k, 13060, 0, 0, 2, NO_CHARGE, 0);
+    CHECK(s.percent == 3 && !s.critical);
+    s = chargeCycle(&bm, &k, 13120, 0, 0, 2, NO_CHARGE, 0);
+    CHECK(s.percent == 2 && s.critical && s.charge_state == BmChargeCutoff);
+    /* It stays when the load drops, and ends with a reading or external power. */
+    cellMv = 3400;
+    s = chargeCycle(&bm, &k, 13180, 0, 0, 2, NO_CHARGE, 0);
+    CHECK(s.percent == 2 && s.critical);
+    s = chargeCycle(&bm, &k, 13240, 0, 1, 1, NO_CHARGE, 0);
+    CHECK(s.percent == 3 && !s.critical);
+    s = chargeCycle(&bm, &k, 13300, 5, 0, 2, ALL, 0);
+    CHECK(s.percent == 5 && !s.critical);
+
+    /* Every condition is needed, and has to be read in this cycle. */
+    static const struct { int mv, ma, online, status; uint32_t answered; } no[] = {
+        {3000, 900, 1, 2, NO_CHARGE}, {3000, 900, 0, 3, NO_CHARGE}, {3000, 149, 0, 2, NO_CHARGE},
+        {3000, -900, 0, 2, NO_CHARGE}, {0, 900, 0, 2, NO_CHARGE},
+        {3000, 900, 0, 2, NO_CHARGE & ~(1 << BmVoltage)}, {3000, 900, 0, 2, NO_CHARGE & ~(1 << BmCurrent)},
+        {3000, 900, 0, 2, NO_CHARGE & ~(1 << BmStatus)}, {3000, 900, 0, 2, NO_CHARGE & ~(1 << BmUsbOnline)},
+    };
+    for (unsigned i = 0; i < sizeof no / sizeof no[0]; ++i) {
+        cellMv = no[i].mv; cellMa = no[i].ma;
+        for (int n = 0; n < 5; ++n) {
+            s = chargeCycle(&bm, &k, 20000 + i * 1000 + (uint64_t)n * 60, 0, no[i].online, no[i].status, no[i].answered, 0);
+            CHECK(s.percent == 5 && !s.critical);
+        }
+    }
+    cellMa = 900;
+    /* An old high value: the measured cut-off warns, but never becomes critical. */
+    s = chargeCycle(&bm, &k, 40000, 57, 0, 2, ALL, 0);
+    cellMv = 3050;
+    for (int n = 0; n < 50; ++n) {
+        s = chargeCycle(&bm, &k, 40060 + (uint64_t)n * 60, 0, 0, 2, NO_CHARGE, 0);
+        CHECK(!s.critical && s.percent == (n ? 10 : 57) && warns(&s) == (n > 0));
+    }
+    cellMv = 3700;
+    s = chargeCycle(&bm, &k, 50000, 56, 0, 2, ALL, 0);
+    CHECK(s.percent == 56 && !warns(&s));
 }
 
 static void test_measured_power(void)
@@ -514,8 +551,8 @@ int main(void)
     test_full_cycle();
     test_unknown_capacity();
     test_charge_kept();
-    test_charge_kept_on_power();
-    test_charge_really_low();
+    test_charge_link_outage();
+    test_charge_cutoff();
     test_measured_power();
     test_pd_input_and_net_discharge();
     test_error_retention_and_timeout();

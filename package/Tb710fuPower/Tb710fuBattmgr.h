@@ -81,7 +81,7 @@ typedef struct {
     int charge_known;             /* percent comes from a reading: this cycle's, or an earlier one kept below */
     int charge_state;             /* BmCharge*, set by tb710fu_battmgr_keep_charge */
     int present_known;            /* present comes from a reading */
-    int power_fresh;              /* USB online and battery status were both read in this cycle */
+    int at_cutoff;                /* read in this cycle: no external power, discharging, at the cut-off voltage */
     int external_known, status_known; /* unknown charger state must not publish a disconnect */
     int voltage_mv, current_ma;   /* current: positive while the battery takes charge */
     int temperature, temperature_valid;  /* valid: a reading in the range a battery can have */
@@ -95,13 +95,16 @@ typedef struct {
 } Tb710fuBatterySnapshot;
 
 /* The last charge reading, for cycles that end without one. It outlives a loss of the link. */
-enum {BmChargeNone = 0, BmChargeFresh, BmChargeHeld, BmChargeExpired};
-enum {TB710FU_CHARGE_HOLD_S = 180, TB710FU_CHARGE_HOLD_MISSES = 2, TB710FU_CHARGE_EXPIRED_PERCENT = 10};
+enum {BmChargeNone = 0, BmChargeFresh, BmChargeKept, BmChargeCutoff};
+/* The cut-off comes from this board's stock adsp_dtb.mbn, gauge_cfg: vbat-cut-off-mv 0xc1c, ibatt-cutoff-min-ma 0x96.
+ * It has to be measured twice, a refresh period of awake time apart, so that one load peak does not count. */
+enum {TB710FU_CUTOFF_MV = 3100, TB710FU_CUTOFF_MIN_MA = 150, TB710FU_CUTOFF_CONFIRM_S = 60};
+enum {TB710FU_WARN_PERCENT = 10, TB710FU_CRITICAL_PERCENT = 2};
 typedef struct {
     int known, percent, critical;
     int present_known, present;
-    uint32_t misses;
-    uint64_t read_s;
+    int cutoff_seen, cutoff;      /* measured once; confirmed */
+    uint64_t cutoff_s;
 } Tb710fuChargeKeeper;
 
 enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 4};
@@ -121,9 +124,9 @@ void tb710fu_battmgr_timeout(Tb710fuBattmgr *b);
 int tb710fu_battmgr_receive(Tb710fuBattmgr *b, const uint8_t *data, uint32_t length);
 /* The power source values from the fields read so far. */
 void tb710fu_battmgr_snapshot(const Tb710fuBattmgr *b, Tb710fuBatterySnapshot *s);
-/* Fills a snapshot without a charge reading from the last one. now_s has to run through sleep. After 180 s and two
- * misses the value has expired: at most 10 % is shown, unless external power is charging the battery or it is full.
- * critical is never derived from a missing reading; one that was read stays until external power is seen. */
+/* Fills a snapshot without a charge reading from the last one, which is kept until the next reading: a failed request
+ * says nothing about the battery. Only a confirmed cut-off lowers it: to 2 % and critical when the last reading was in
+ * the warning range, else to 10 % without critical. External power ends critical. now_s is awake time. */
 void tb710fu_battmgr_keep_charge(Tb710fuChargeKeeper *k, Tb710fuBatterySnapshot *s, uint64_t now_s);
 
 #ifdef __cplusplus
