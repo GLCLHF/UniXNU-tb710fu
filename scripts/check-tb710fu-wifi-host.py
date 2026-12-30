@@ -96,6 +96,15 @@ def main():
         if executed.returncode != 0 or 'PASS' not in executed.stdout:
             failures.append(f'test binary failed:\n{executed.stdout[-6000:]}')
 
+    scan_binary = work / 'scan_request_test'
+    scan = run(compiler + CFLAGS + include + ['-I', str(ROOT / 'drivers/Ath12kWifi/include'),
+               str(PACKAGE / 'tests/scan_request_test.c'), '-o', str(scan_binary)])
+    if not scan.returncode:
+        scan = run([str(scan_binary)])
+    report['scan_request'] = {'ok': scan.returncode == 0 and 'PASS' in scan.stdout, 'log': scan.stdout[-4000:]}
+    if not report['scan_request']['ok']:
+        failures.append(f'scan request test failed:\n{scan.stdout[-6000:]}')
+
     report['headers'] = header_runs
     report['failures'] = failures
     report['result'] = 'PASS' if not failures else 'FAIL'
@@ -108,6 +117,7 @@ def main():
             print('\n'.join(['FAIL'] + failures))
         else:
             print(report['run']['log'].strip())
+            print(report['scan_request']['log'].strip())
             print(f'PASS ({report["compiler"]})')
     return 0 if not failures else 1
 

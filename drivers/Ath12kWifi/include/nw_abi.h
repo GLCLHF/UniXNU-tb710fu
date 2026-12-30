@@ -74,6 +74,15 @@ struct nw_wifi_status {
   uint32_t last5_gen, last5_mhz, last5_stage, last5_match, last5_skip;
   int32_t last5_rc;
 };
+/* Channels and names of one Apple80211 scan request. channels == 0 asks for
+ * the full scan; requested keeps the caller's raw count for diagnostics. */
+enum { NW_SCAN_NAMES_MAX = 10 };
+struct nw_scan_name { uint8_t length, bytes[32]; };
+struct nw_scan_want {
+  uint32_t requested, channels, names;
+  uint16_t mhz[NW_WIFI_MAX_CHANNELS];
+  struct nw_scan_name name[NW_SCAN_NAMES_MAX];
+};
 typedef int (*nw_packet_reader)(void *context, size_t offset, void *destination, size_t length);
 struct nw_wifi_events {
   void (*scan_done)(void);

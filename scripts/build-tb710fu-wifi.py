@@ -49,7 +49,7 @@ CPP_SOURCES = [PACKAGE / name for name in (
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuWifiRegs.h', 'Tb710fuWifiBoard.h', 'Tb710fuWifiMhi.h', 'Tb710fuWifiManifest.h',
     'Tb710fuWifiProto.h', 'Tb710fuWifiFirmware.h', 'Tb710fuWifiPcie.h', 'Tb710fuWifiPcieTables.h',
-    'Tb710fuWcnPmu.h')]
+    'Tb710fuWcnPmu.h', 'Tb710fuWifiScan.h')]
 TARGET = 'arm64e-apple-ios27.0'
 
 
