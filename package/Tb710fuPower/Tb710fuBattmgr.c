@@ -205,17 +205,20 @@ void tb710fu_battmgr_snapshot(const Tb710fuBattmgr *b, Tb710fuBatterySnapshot *s
 #define HAS(f) (((b->valid | b->charge_known) >> (f)) & 1u)
 #define V(f) (b->value[(f)])
     const int status = HAS(BmStatus) ? V(BmStatus) : 0;  /* POWER_SUPPLY_STATUS: 1 charging, 2 discharging, 3 not charging, 4 full */
-    s->present = HAS(BmPresent) ? V(BmPresent) != 0 : HAS(BmCapacity);
+    s->charge_known = HAS(BmCapacity) && V(BmCapacity) >= 0;
+    s->charge_state = s->charge_known ? BmChargeFresh : BmChargeNone;
+    s->present_known = HAS(BmPresent) || s->charge_known;
+    s->present = HAS(BmPresent) ? V(BmPresent) != 0 : s->charge_known;
     s->external_known = HAS(BmUsbOnline);
     s->status_known = HAS(BmStatus);
     s->external = HAS(BmUsbOnline) && V(BmUsbOnline) != 0;
-    const int percent = HAS(BmCapacity) ? (int)(((int64_t)V(BmCapacity) + 50) / 100) : 0;
-    s->percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
-    s->charge_known = HAS(BmCapacity);
+    s->power_fresh = (b->valid >> BmUsbOnline) & (b->valid >> BmStatus) & 1u;
+    const int percent = s->charge_known ? (int)(((int64_t)V(BmCapacity) + 50) / 100) : -1;
+    s->percent = percent > 100 ? 100 : percent;
     s->input_suspended = -1;
     s->charging = s->external && status == 1 && (!HAS(BmCurrent) || V(BmCurrent) <= 0);
     s->fully_charged = s->external && (status == 4 || s->percent == 100);
-    s->critical = s->present && s->external_known && !s->external && s->percent <= 2;
+    s->critical = s->charge_known && s->present && s->external_known && !s->external && s->percent <= 2;
     s->voltage_mv = HAS(BmVoltage) ? V(BmVoltage) / 1000 : 0;
     s->current_ma = HAS(BmCurrent) ? -(V(BmCurrent) / 1000) : 0;
     /* -40 to 90 C; the firmware answers a fixed out-of-range value when it has no reading */
@@ -251,4 +254,37 @@ void tb710fu_battmgr_snapshot(const Tb710fuBattmgr *b, Tb710fuBatterySnapshot *s
         HAS(BmUsbVoltage) && s->adapter_mv > 0 && HAS(BmUsbCurrent) && s->adapter_ma > 0;
 #undef HAS
 #undef V
+}
+
+void tb710fu_battmgr_keep_charge(Tb710fuChargeKeeper *k, Tb710fuBatterySnapshot *s, uint64_t now_s)
+{
+    if (s->present_known) {
+        k->present_known = 1;
+        k->present = s->present;
+    } else if (k->present_known) {
+        s->present = k->present;
+    }
+    if (s->external) k->critical = 0;
+    if (s->charge_known) {
+        k->known = 1;
+        k->percent = s->percent;
+        k->critical = s->critical;
+        k->misses = 0;
+        k->read_s = now_s;
+        return;
+    }
+    if (!k->known) return;
+    if (k->misses < UINT32_MAX) k->misses++;
+    const int full = s->fully_charged;  /* without a reading this is the charger's own "full" */
+    s->charge_known = 1;
+    s->percent = k->percent;
+    s->critical = k->critical && s->present && s->external_known && !s->external;
+    if (k->misses < TB710FU_CHARGE_HOLD_MISSES || now_s - k->read_s <= TB710FU_CHARGE_HOLD_S) {
+        s->charge_state = BmChargeHeld;
+        s->fully_charged = full || (s->external && s->percent == 100);
+        return;
+    }
+    s->charge_state = BmChargeExpired;
+    if (!(s->power_fresh && (s->charging || full)) && s->percent > TB710FU_CHARGE_EXPIRED_PERCENT)
+        s->percent = TB710FU_CHARGE_EXPIRED_PERCENT;
 }

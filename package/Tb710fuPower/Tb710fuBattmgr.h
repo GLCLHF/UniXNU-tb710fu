@@ -77,8 +77,11 @@ typedef struct {
  * charge comes from BATT_CAPACITY. Firmware reports discharge positive, macOS charge positive. */
 typedef struct {
     int present, external, charging, fully_charged, critical;
-    int percent;                  /* 0..100 */
-    int charge_known;             /* percent comes from a reading, not a default */
+    int percent;                  /* 0..100, -1 unknown */
+    int charge_known;             /* percent comes from a reading: this cycle's, or an earlier one kept below */
+    int charge_state;             /* BmCharge*, set by tb710fu_battmgr_keep_charge */
+    int present_known;            /* present comes from a reading */
+    int power_fresh;              /* USB online and battery status were both read in this cycle */
     int external_known, status_known; /* unknown charger state must not publish a disconnect */
     int voltage_mv, current_ma;   /* current: positive while the battery takes charge */
     int temperature, temperature_valid;  /* valid: a reading in the range a battery can have */
@@ -90,6 +93,16 @@ typedef struct {
     int usb_limit_ua, usb_max_ua, source_watts, pd_verified, input_suspended; /* -1 unavailable */
     int ctrl_limit_ua;            /* BATT_CHG_CTRL_LIM, the charger's charge current limit, 0 unknown */
 } Tb710fuBatterySnapshot;
+
+/* The last charge reading, for cycles that end without one. It outlives a loss of the link. */
+enum {BmChargeNone = 0, BmChargeFresh, BmChargeHeld, BmChargeExpired};
+enum {TB710FU_CHARGE_HOLD_S = 180, TB710FU_CHARGE_HOLD_MISSES = 2, TB710FU_CHARGE_EXPIRED_PERCENT = 10};
+typedef struct {
+    int known, percent, critical;
+    int present_known, present;
+    uint32_t misses;
+    uint64_t read_s;
+} Tb710fuChargeKeeper;
 
 enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 4};
 
@@ -108,6 +121,10 @@ void tb710fu_battmgr_timeout(Tb710fuBattmgr *b);
 int tb710fu_battmgr_receive(Tb710fuBattmgr *b, const uint8_t *data, uint32_t length);
 /* The power source values from the fields read so far. */
 void tb710fu_battmgr_snapshot(const Tb710fuBattmgr *b, Tb710fuBatterySnapshot *s);
+/* Fills a snapshot without a charge reading from the last one. now_s has to run through sleep. After 180 s and two
+ * misses the value has expired: at most 10 % is shown, unless external power is charging the battery or it is full.
+ * critical is never derived from a missing reading; one that was read stays until external power is seen. */
+void tb710fu_battmgr_keep_charge(Tb710fuChargeKeeper *k, Tb710fuBatterySnapshot *s, uint64_t now_s);
 
 #ifdef __cplusplus
 }

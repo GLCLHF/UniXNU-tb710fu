@@ -25,6 +25,7 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #endif
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <libkern/c++/OSBoolean.h>
@@ -52,7 +53,7 @@ extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uin
                                           uint8_t hpd_state, uint8_t hpd_irq) __attribute__((weak_import));
 
 // [0] stage (1 class up, 2 channel registered, 3 channel up, 4 published; negative: the step that failed),
-// [1] percent, [2] mV, [3] mA, [4] temperature (raw hundredths), [5] flags (bit 0 present, 1 external, 2 charging,
+// [1] percent (-1 unknown), [2] mV, [3] mA, [4] temperature (raw hundredths), [5] flags (bit 0 present, 1 external, 2 charging,
 // 3 full, 4 notifications enabled), [6] refresh cycles, [7] answers, [8] timeouts | errors << 16,
 // [9] notifications, [10] USB type (raw), [11] full mAh, [12] design mAh, [13] cycles,
 // [14] messages dropped (ring full) | ignored << 16, [15] send refusals
@@ -238,6 +239,7 @@ class Tb710fuBattery : public IOPMPowerSource {
     } lastNotified = {};
     uint32_t refreshes = 0;
     Tb710fuBattmgr bm;
+    Tb710fuChargeKeeper keeper = {};
     QcomUcsi ucsi = {};
     QcomAltmode altmode = {};
     uint32_t ucsiPending = 0;
@@ -373,9 +375,58 @@ class Tb710fuBattery : public IOPMPowerSource {
         native_battery_raw[8] = bm.last_timeout;
         native_battery_raw[9] = (bm.valid >> BmCtrlLimit) & 1 ? bm.value[BmCtrlLimit] : -1;
     }
+    // Runs through sleep: a charge read before a long sleep is old.
+    static uint64_t continuousS() {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+        return ns / 1000000000ULL;
+    }
+    // Capacity, warn and critical level; nothing is set before the first reading. Returns the warn level.
+    bool publishCharge(const Tb710fuBatterySnapshot &s) {
+        const bool atWarn = s.present && s.external_known && !s.external && s.charge_known && s.percent <= 10;
+        setAtWarnLevel(atWarn);
+        setAtCriticalLevel(s.critical);
+        if (s.charge_known) setCurrentCapacity((unsigned)s.percent);
+        native_battery_stats[1] = s.percent;
+        return atWarn;
+    }
+    void publishBatteryData(const Tb710fuBatterySnapshot &s) {
+        if (OSDictionary *bdata = OSDictionary::withCapacity(6)) {
+            const auto putNum = [&](const char *k, int64_t v) {
+                OSNumber *n = OSNumber::withNumber((unsigned long long)v, 32);
+                if (n) { bdata->setObject(k, n); n->release(); }
+            };
+            if (s.design_mah > 0) putNum("DesignCapacity", s.design_mah);
+            if (s.full_mah > 0) { putNum("NominalChargeCapacity", s.full_mah); putNum("FullChargeCapacity", s.full_mah); }
+            putNum("CycleCount", s.cycles > 0 ? s.cycles : 0);
+            putNum("PermanentFailureStatus", 0);
+            if (s.charge_known) putNum("StateOfCharge", s.percent);
+            const OSSymbol *key = OSSymbol::withCString("BatteryData");
+            if (key) setPSProperty(key, bdata);
+            OSSafeReleaseNULL(key);
+            bdata->release();
+        }
+    }
+    // The link is down, so no cycle ends any more: let the last charge expire all the same. Sends nothing.
+    void publishWithoutLink() {
+        IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE);
+        if (!published || !lock) return;
+        IOSimpleLockLock(lock);
+        Tb710fuBatterySnapshot s = gPowerSample.readings;
+        IOSimpleLockUnlock(lock);
+        s.charge_known = s.present_known = s.power_fresh = s.fully_charged = 0;
+        s.percent = -1;
+        tb710fu_battmgr_keep_charge(&keeper, &s, continuousS());
+        lastNotified.valid = false;
+        (void)publishCharge(s);
+        if (s.external_known && s.status_known) flag("FullyCharged", s.fully_charged);
+        publishBatteryData(s);
+        updateStatus();
+    }
     void publish() {
         Tb710fuBatterySnapshot s = {};
         tb710fu_battmgr_snapshot(&bm, &s);
+        tb710fu_battmgr_keep_charge(&keeper, &s, continuousS());
         const uint64_t sampleMach = mach_absolute_time();
         if (s.temperature_valid) {
             const int32_t rounded = (s.temperature >= 0) ? (s.temperature + 5) / 10 : (s.temperature - 5) / 10;
@@ -400,10 +451,7 @@ class Tb710fuBattery : public IOPMPowerSource {
             flag("AppleRawExternalConnected", s.external);
         }
         if (s.external_known && s.status_known) setIsCharging(s.charging);
-        const bool atWarn = s.present && s.external_known && !s.external && s.charge_known && s.percent <= 10;
-        setAtWarnLevel(atWarn);
-        setAtCriticalLevel(s.critical);
-        setCurrentCapacity((unsigned)s.percent);
+        const bool atWarn = publishCharge(s);
         setMaxCapacity(100);
         setVoltage((unsigned)(s.voltage_mv > 0 ? s.voltage_mv : 0));
         setAmperage(s.current_ma);
@@ -434,6 +482,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (s.external_known && s.status_known) flag("FullyCharged", s.fully_charged);
         number("InstantAmperage", s.current_ma);
         setProperty("Tb710fuPowerCycle", bm.cycles_done, 32);
+        setProperty("Tb710fuChargeState", static_cast<uint64_t>(s.charge_state), 32);
         setProperty("Tb710fuBatteryPowerValid", s.battery_power_valid ? kOSBooleanTrue : kOSBooleanFalse);
         setProperty("Tb710fuUsbInputPowerValid", s.usb_power_valid ? kOSBooleanTrue : kOSBooleanFalse);
         setProperty("Tb710fuUsbInputVoltageMv", static_cast<uint32_t>(s.adapter_mv), 32);
@@ -448,21 +497,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (s.full_mah > 0) {number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah);}
         if (s.design_mah > 0) number("DesignCapacity", s.design_mah);
         if (s.ctrl_limit_ua > 0) number("ChargeControlLimit", s.ctrl_limit_ua / 1000);
-        if (OSDictionary *bdata = OSDictionary::withCapacity(6)) {
-            const auto putNum = [&](const char *k, int64_t v) {
-                OSNumber *n = OSNumber::withNumber((unsigned long long)v, 32);
-                if (n) { bdata->setObject(k, n); n->release(); }
-            };
-            if (s.design_mah > 0) putNum("DesignCapacity", s.design_mah);
-            if (s.full_mah > 0) { putNum("NominalChargeCapacity", s.full_mah); putNum("FullChargeCapacity", s.full_mah); }
-            putNum("CycleCount", s.cycles > 0 ? s.cycles : 0);
-            putNum("PermanentFailureStatus", 0);
-            putNum("StateOfCharge", s.percent);
-            const OSSymbol *key = OSSymbol::withCString("BatteryData");
-            if (key) setPSProperty(key, bdata);
-            OSSafeReleaseNULL(key);
-            bdata->release();
-        }
+        publishBatteryData(s);
         if (OSDictionary *cdata = OSDictionary::withCapacity(3)) {
             const auto putNum = [&](const char *k, uint32_t v) {
                 OSNumber *n = OSNumber::withNumber((unsigned long long)v, 32);
@@ -506,7 +541,7 @@ class Tb710fuBattery : public IOPMPowerSource {
             OSSafeReleaseNULL(key);
             adapter->release();
         }
-        native_battery_stats[1] = s.percent; native_battery_stats[2] = s.voltage_mv; native_battery_stats[3] = s.current_ma;
+        native_battery_stats[2] = s.voltage_mv; native_battery_stats[3] = s.current_ma;
         native_battery_stats[4] = s.temperature;
         native_battery_stats[5] = s.present | s.external << 1 | s.charging << 2 | s.fully_charged << 3 | bm.enabled << 4;
         native_battery_stats[10] = (bm.valid >> BmUsbType) & 1 ? bm.value[BmUsbType] : -1;
@@ -665,7 +700,12 @@ class Tb710fuBattery : public IOPMPowerSource {
     }
     static void refreshAction(OSObject *owner, IOTimerEventSource *sender) {
         Tb710fuBattery *self = OSDynamicCast(Tb710fuBattery, owner);
-        if (!self || !self->wasUp) return;
+        if (!self) return;
+        if (!self->wasUp) {
+            self->publishWithoutLink();
+            sender->setTimeoutMS(kRefreshMs);
+            return;
+        }
         tb710fu_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
         self->handle(BmAnswer);
         sender->setTimeoutMS(kRefreshMs);

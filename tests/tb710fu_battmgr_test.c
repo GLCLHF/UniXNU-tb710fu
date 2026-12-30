@@ -140,6 +140,140 @@ static void test_unknown_capacity(void)
     CHECK(!s.charge_known);
 }
 
+/* One cycle in which the DSP answers only the fields in `answered`; the others time out, or fail when error is set.
+ * The result is what the driver publishes at now_s. */
+static Tb710fuBatterySnapshot chargeCycle(Tb710fuBattmgr *bm, Tb710fuChargeKeeper *k, uint64_t now_s, int percent,
+                                          int online, int status, uint32_t answered, int error)
+{
+    uint8_t out[TB710FU_BATTMGR_REQUEST_BYTES], reply[24];
+    const uint32_t before = bm->cycles_done;
+    tb710fu_battmgr_refresh(bm, 0);
+    while (bm->cycles_done == before) {
+        if (!tb710fu_battmgr_next(bm, out)) { CHECK(0 && "cycle stopped"); break; }
+        const unsigned field = bm->cursor;
+        const uint32_t value = field == BmCapacity ? (uint32_t)(percent * 100) : field == BmUsbOnline ? (uint32_t)online :
+                               field == BmStatus ? (uint32_t)status : field == BmPresent ? 1u : 0u;
+        if (!((answered >> field) & 1u) && !error) { tb710fu_battmgr_timeout(bm); continue; }
+        frame(reply, get32(out + 8), get32(out + 16), value, (answered >> field) & 1u ? 0 : 1);
+        tb710fu_battmgr_receive(bm, reply, 24);
+    }
+    Tb710fuBatterySnapshot s;
+    memset(&s, 0, sizeof s);
+    tb710fu_battmgr_snapshot(bm, &s);
+    tb710fu_battmgr_keep_charge(k, &s, now_s);
+    return s;
+}
+
+enum { ALL = 0x7fffffff, NO_CHARGE = ALL & ~(1 << BmCapacity) };
+static int warns(const Tb710fuBatterySnapshot *s)  /* publishCharge in Tb710fuBattery.cpp */
+{
+    return s->present && s->external_known && !s->external && s->charge_known && s->percent <= 10;
+}
+
+static void test_charge_kept(void)
+{
+    for (int error = 0; error < 2; ++error) {
+        Tb710fuBattmgr bm;
+        Tb710fuChargeKeeper k = {0};
+        Tb710fuBatterySnapshot s;
+        tb710fu_battmgr_init(&bm);
+        /* Before the first reading: neither 0 % nor critical, on battery and with everything failing. */
+        s = chargeCycle(&bm, &k, 10, 0, 0, 2, NO_CHARGE, error);
+        CHECK(!s.charge_known && s.percent == -1 && !s.critical && !warns(&s) && !s.fully_charged);
+        s = chargeCycle(&bm, &k, 70, 0, 0, 2, 0, error);
+        CHECK(!s.charge_known && s.percent == -1 && !s.critical && !warns(&s));
+        /* A miss on battery, then recovery. */
+        s = chargeCycle(&bm, &k, 100, 57, 0, 2, ALL, error);
+        CHECK(s.percent == 57 && s.charge_state == BmChargeFresh);
+        s = chargeCycle(&bm, &k, 160, 0, 0, 2, NO_CHARGE, error);
+        CHECK(s.charge_known && s.percent == 57 && !s.critical && !warns(&s) && s.charge_state == BmChargeHeld);
+        s = chargeCycle(&bm, &k, 220, 56, 0, 2, ALL, error);
+        CHECK(s.percent == 56 && s.charge_state == BmChargeFresh);
+        /* Every field missing: the battery is still installed. */
+        s = chargeCycle(&bm, &k, 280, 0, 0, 0, 0, error);
+        CHECK(s.present && s.percent == 56 && !s.critical);
+        /* Repeated misses on battery: held for 180 s, then at most 10 % with a warning, never critical. */
+        s = chargeCycle(&bm, &k, 400, 0, 0, 2, NO_CHARGE, error);
+        CHECK(s.percent == 56 && !warns(&s));
+        s = chargeCycle(&bm, &k, 401, 0, 0, 2, NO_CHARGE, error);
+        CHECK(s.percent == 10 && s.charge_state == BmChargeExpired && warns(&s) && !s.critical);
+        s = chargeCycle(&bm, &k, 90000, 0, 0, 2, NO_CHARGE, error);
+        CHECK(s.percent == 10 && !s.critical);
+        s = chargeCycle(&bm, &k, 90060, 55, 0, 2, ALL, error);
+        CHECK(s.percent == 55 && !warns(&s));
+        /* A long sleep and one miss: held for that cycle only. */
+        s = chargeCycle(&bm, &k, 120000, 0, 0, 2, NO_CHARGE, error);
+        CHECK(s.percent == 55 && !s.critical);
+        s = chargeCycle(&bm, &k, 120060, 0, 0, 2, NO_CHARGE, error);
+        CHECK(s.percent == 10 && !s.critical);
+    }
+}
+
+static void test_charge_kept_on_power(void)
+{
+    Tb710fuBattmgr bm;
+    Tb710fuChargeKeeper k = {0};
+    Tb710fuBatterySnapshot s;
+    tb710fu_battmgr_init(&bm);
+    s = chargeCycle(&bm, &k, 0, 100, 1, 1, ALL, 0);
+    CHECK(s.fully_charged);
+    s = chargeCycle(&bm, &k, 60, 0, 1, 1, NO_CHARGE, 0);
+    CHECK(s.percent == 100 && s.fully_charged && !s.critical);
+    /* Expired while charging: the number stays, but it no longer proves a full battery. */
+    s = chargeCycle(&bm, &k, 300, 0, 1, 1, NO_CHARGE, 0);
+    CHECK(s.percent == 100 && !s.fully_charged && !warns(&s));
+    s = chargeCycle(&bm, &k, 360, 0, 1, 4, NO_CHARGE, 0);
+    CHECK(s.percent == 100 && s.fully_charged);
+    /* A weak port that lets the battery drain, power that is no longer read, and unplugging. */
+    s = chargeCycle(&bm, &k, 420, 0, 1, 2, NO_CHARGE, 0);
+    CHECK(s.percent == 10 && !s.critical);
+    s = chargeCycle(&bm, &k, 430, 0, 1, 1, NO_CHARGE & ~(1 << BmStatus), 0);
+    CHECK(s.percent == 10);  /* the old "discharging" stays */
+    s = chargeCycle(&bm, &k, 440, 0, 1, 1, NO_CHARGE, 0);
+    CHECK(s.percent == 100);
+    s = chargeCycle(&bm, &k, 450, 0, 1, 1, NO_CHARGE & ~(1 << BmStatus), 0);
+    CHECK(s.charging && s.percent == 10);  /* an old "charging" proves nothing */
+    s = chargeCycle(&bm, &k, 480, 0, 1, 1, 0, 0);
+    CHECK(s.external && s.percent == 10 && !s.critical);
+    s = chargeCycle(&bm, &k, 540, 0, 0, 2, NO_CHARGE, 0);
+    CHECK(s.percent == 10 && warns(&s) && !s.critical);
+}
+
+static void test_charge_really_low(void)
+{
+    Tb710fuBattmgr bm;
+    Tb710fuChargeKeeper k = {0};
+    Tb710fuBatterySnapshot s;
+    tb710fu_battmgr_init(&bm);
+    for (int percent = 12; percent >= 0; --percent) {
+        s = chargeCycle(&bm, &k, (uint64_t)(12 - percent) * 60, percent, 0, 2, ALL, 0);
+        CHECK(s.percent == percent && warns(&s) == (percent <= 10) && s.critical == (percent <= 2));
+    }
+    /* A fall behind a miss is seen with the next reading. */
+    s = chargeCycle(&bm, &k, 1000, 4, 0, 2, ALL, 0);
+    s = chargeCycle(&bm, &k, 1060, 0, 0, 2, NO_CHARGE, 0);
+    CHECK(s.percent == 4 && warns(&s) && !s.critical);
+    s = chargeCycle(&bm, &k, 1120, 2, 0, 2, ALL, 0);
+    CHECK(s.critical);
+    /* A critical level that was read is not cleared by a miss, however long, but by external power. */
+    s = chargeCycle(&bm, &k, 1180, 0, 0, 2, NO_CHARGE, 0);
+    CHECK(s.percent == 2 && s.critical);
+    s = chargeCycle(&bm, &k, 9000, 0, 0, 2, NO_CHARGE, 0);
+    CHECK(s.percent == 2 && s.critical);
+    s = chargeCycle(&bm, &k, 9060, 0, 1, 1, NO_CHARGE, 0);
+    CHECK(!s.critical);
+    s = chargeCycle(&bm, &k, 9120, 0, 0, 2, NO_CHARGE, 0);
+    CHECK(!s.critical && warns(&s));
+    /* A lost link clears the codec, not the last reading. */
+    s = chargeCycle(&bm, &k, 9200, 80, 0, 2, ALL, 0);
+    tb710fu_battmgr_init(&bm);
+    s = chargeCycle(&bm, &k, 9260, 0, 0, 2, NO_CHARGE, 0);
+    CHECK(s.percent == 80 && !s.critical);
+    /* A negative answer is not a reading. */
+    s = chargeCycle(&bm, &k, 9300, -1, 0, 2, ALL, 0);
+    CHECK(s.percent == 80 && !s.critical);
+}
+
 static void test_measured_power(void)
 {
     Tb710fuBattmgr bm;
@@ -379,6 +513,9 @@ int main(void)
     printf("TB710FU battery codec host test\n");
     test_full_cycle();
     test_unknown_capacity();
+    test_charge_kept();
+    test_charge_kept_on_power();
+    test_charge_really_low();
     test_measured_power();
     test_pd_input_and_net_discharge();
     test_error_retention_and_timeout();
