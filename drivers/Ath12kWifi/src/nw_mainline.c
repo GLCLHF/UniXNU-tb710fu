@@ -38,6 +38,11 @@ static struct nw_scan_narrow narrow;
 static struct nw_bss_info *bss_spare; /* second buffer, to merge an older snapshot */
 static struct { u8 length, ssid[32]; } scan_ssid; /* what a full follow-up asks for */
 static unsigned long narrow_start;
+/* Control sessions, 0 for none. A stopped supplicant starts no scan of its
+ * own; any other may be about to reconnect with the scan it is asked for.
+ * Radio-on leaves it stopped only if it holds a profile, else it selects a
+ * network itself. An AUTHENTICATE since the last JOIN proves the profile. */
+static struct { uint64_t stopped, profile; } supplicant;
 /* jiffies stop during system sleep. slept_ms belongs to entries last heard
  * before slept_at; repeated short sleeps add up. */
 static u64 clock_lead_ms, slept_ms;
@@ -97,9 +102,12 @@ static void note_sleep(void) {
   clock_lead_ms = lead;
   lx_shared_spin_unlock(&boundary_lock);
 }
-/* Neither connected nor joining, and no request that would change that. */
+static bool supplicant_stopped(void) {
+  return supplicant.stopped && supplicant.stopped == nw_cfg80211_owner();
+}
+/* Neither connected nor joining, and nobody about to change that. */
 static bool narrow_idle(void) {
-  return status.state < NW_STA_AUTH && status.state != NW_STA_OFF && !join_waiting && !radio.transition &&
+  return supplicant_stopped() && status.state < NW_STA_AUTH && status.state != NW_STA_OFF && !join_waiting && !radio.transition &&
     !radio.pending && (!ui.operation || ui.operation == NW_CONTROL_SCAN_REQUEST);
 }
 /* A limited scan says nothing about the other channels. Append what the last
@@ -276,6 +284,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
   switch (operation) {
   case NW_CONTROL_AUTHENTICATE: {
     hint_awaiting_auth = false;
+    supplicant.stopped = 0; supplicant.profile = view->header.session;
     status.state = NW_STA_AUTH;
     const void *ssid = nw_control_get(view, NW_CONTROL_ATTR_SSID, &length);
     if (ssid && length <= 32) { status.ssid_len = length; memcpy(status.ssid, ssid, length); }
@@ -361,7 +370,7 @@ int nw_mainline_init(void) {
   /* Keep the UI snapshot outside the kernel collection's fixed data gap. */
   bsses = kcalloc(UI_BSS_MAX, sizeof(*bsses), GFP_KERNEL);
   if (!bsses) return -ENOMEM;
-  memset(&narrow, 0, sizeof(narrow)); memset(&scan_ssid, 0, sizeof(scan_ssid));
+  memset(&supplicant, 0, sizeof(supplicant)); memset(&narrow, 0, sizeof(narrow)); memset(&scan_ssid, 0, sizeof(scan_ssid));
   slept_ms = clock_lead_ms = 0; slept_at = jiffies; note_sleep(); slept_ms = 0;
   bss_spare = kcalloc(UI_BSS_MAX, sizeof(*bss_spare), GFP_KERNEL); /* without it every scan is full */
   const struct nw_cfg80211_observer callbacks = { .ready = ready, .event = event, .channels = update_channels, .attempt = note_attempt,
@@ -425,6 +434,7 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
   if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
   if (ui.operation == NW_CONTROL_DISCONNECT_REQUEST) { lx_shared_spin_unlock(&boundary_lock); return -EBUSY; }
   if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
+  supplicant.stopped = supplicant.profile = 0;
   memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_JOIN_REQUEST;
   memcpy(ui.ssid, ssid, length); ui.ssid_length = length;
   if (address) { ui.has_bssid = 1; memcpy(ui.bssid, address, ETH_ALEN); }
@@ -609,8 +619,14 @@ void nw_mainline_run(void) {
       lx_shared_spin_unlock(&boundary_lock);
       if (same_vote) {
         u8 bytes[64]; struct nw_control_builder b;
-        if (!nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), NW_CONTROL_POWER_REQUEST, 0) &&
-            !nw_control_put_u32(&b, NW_CONTROL_ATTR_OPERSTATE, power_enabled)) nw_cfg80211_event_send(&b);
+        const bool sent = !nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), NW_CONTROL_POWER_REQUEST, 0) &&
+            !nw_control_put_u32(&b, NW_CONTROL_ATTR_OPERSTATE, power_enabled) && !nw_cfg80211_event_send(&b);
+        lx_shared_spin_lock(&boundary_lock);
+        if (radio.revision == power_revision) {
+          if (!power_enabled) supplicant.stopped = sent ? nw_cfg80211_owner() : 0;
+          else if (supplicant.profile != nw_cfg80211_owner()) supplicant.stopped = 0;
+        }
+        lx_shared_spin_unlock(&boundary_lock);
         lx_log(6, "wifi: radio %s applied", power_enabled ? "on" : "off");
       }
     } else {
@@ -633,6 +649,11 @@ void nw_mainline_run(void) {
   if (ui.operation == NW_CONTROL_JOIN_REQUEST && ui.frequency &&
       (lx_boottime_ns() / 1000000ULL >= ui.hint_until || !hint_channel_valid(ui.frequency)))
     ui.frequency = 0;
+  /* The supplicant may have changed since the request was queued. */
+  if (ui.operation == NW_CONTROL_SCAN_REQUEST && !supplicant_stopped() && nw_scan_narrow_marker(ui.ssid, ui.ssid_length)) {
+    nw_scan_narrow_disarm(&narrow); memset(ui.ssid, 0, sizeof(ui.ssid));
+    ui.ssid_length = scan_ssid.length; memcpy(ui.ssid, scan_ssid.ssid, scan_ssid.length);
+  }
   pending = ui; bool power_changing = radio.pending; lx_shared_spin_unlock(&boundary_lock);
   if (scan_ack && nw_events.scan_done) nw_events.scan_done();
   if (power_changing) { memzero_explicit(&pending, sizeof(pending)); nw_mainline_poll(); return; }
@@ -662,6 +683,7 @@ void nw_mainline_run(void) {
       if (!memcmp(&ui, &pending, sizeof(ui))) {
         memzero_explicit(&ui, sizeof(ui));
         if (pending.operation == NW_CONTROL_SCAN_REQUEST && status.state == NW_STA_IDLE) status.state = NW_STA_SCANNING;
+        if (pending.operation == NW_CONTROL_DISCONNECT_REQUEST) supplicant.stopped = nw_cfg80211_owner();
         if (pending.operation == NW_CONTROL_JOIN_REQUEST) {
           hint_awaiting_auth = pending.frequency != 0;
           status.state = NW_STA_AUTH; status.result = NW_RES_OK; epoch++;

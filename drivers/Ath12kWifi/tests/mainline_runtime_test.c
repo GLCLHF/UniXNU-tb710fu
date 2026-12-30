@@ -24,6 +24,7 @@ static unsigned reads, releases, receives, wireless_events;
 static bool fail_allocation, block_info;
 static unsigned joins_sent;
 static uint64_t join_session;
+static size_t last_scan_length;
 static uint32_t join_mhz;
 static u8 ethernet[1600], last_wireless[8192];
 static size_t last_wireless_length;
@@ -58,6 +59,7 @@ static int transport_send(void *context, uint64_t owner, const void *bytes, size
   (void)context; (void)owner; struct nw_control_view view; assert(!nw_control_decode(bytes, length, &view));
   if (view.header.kind == NW_CONTROL_REPLY && view.header.operation == NW_CONTROL_INFO && block_info)
     return NW_CONTROL_SEND_AGAIN;
+  if (view.header.operation == NW_CONTROL_SCAN_REQUEST) nw_control_get(&view, NW_CONTROL_ATTR_SSID, &last_scan_length);
   if (view.header.operation == NW_CONTROL_JOIN_REQUEST) {
     joins_sent++; join_session = owner; join_mhz = 0;
     nw_control_get_u32(&view, NW_CONTROL_ATTR_FREQUENCY, &join_mhz);
@@ -427,7 +429,59 @@ static unsigned age_of(u8 id) {
 }
 /* jiffies follow the clock only when it is read, as each worker step does. */
 static void advance(unsigned ms) { ticks += ms; lx_now_ms(); }
+/* Whether a menu scan with a channel list would be limited now. */
+static bool narrows(void) {
+  struct nw_scan_want want = { .requested = 1, .channels = 1, .mhz = {5785} };
+  memzero_explicit(&ui, sizeof(ui)); scan_waiting = false;
+  const int result = nw_wifi_menu_scan_channels(NULL, 0, &want);
+  const bool marked = !result && nw_scan_narrow_marker(ui.ssid, ui.ssid_length);
+  assert(result || marked || !ui.ssid_length);
+  memzero_explicit(&ui, sizeof(ui)); nw_scan_narrow_disarm(&narrow); scan_waiting = false;
+  return marked;
+}
+static void radio_cycle(void) { nw_wifi_power(0); nw_mainline_run(); nw_wifi_power(1); nw_mainline_run(); }
+static void authenticated(uint64_t session) {
+  struct nw_control_view view = { .header = { .session = session } }; event(NW_CONTROL_AUTHENTICATE, 0, &view);
+}
+static void lose_link(unsigned reason, bool local) {
+  u8 bytes[96]; struct nw_control_builder b; struct nw_control_view view;
+  assert(!nw_control_begin(&b, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_DISCONNECTED, 0, 1, 1, 0));
+  assert(!nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, reason) && !nw_control_put_u32(&b, NW_CONTROL_ATTR_LOCAL_ONLY, local));
+  assert(!nw_control_decode(bytes, b.length, &view)); event(NW_CONTROL_DISCONNECTED, 0, &view);
+  assert(status.state == NW_STA_IDLE);
+}
+static uint64_t supplicant_attach(void) {
+  uint64_t session; assert(!nw_wifi_control_attach(&session)); send_initial_info(session); assert(nw_cfg80211_owner() == session); return session;
+}
+/* Only a supplicant known to be stopped may be handed a limited scan. */
+static void supplicant_ownership(void) {
+  uint64_t session = supplicant_attach();
+  clear_connection(NW_STA_IDLE); assert(!narrows());                /* boot: its autoselect scan may be pending */
+  radio_cycle(); assert(!narrows());                               /* radio-on without a profile autoselects */
+  assert(!nw_wifi_connect((const u8 *)"home", 4, NULL, NULL, 0) && !narrows());
+  join_waiting = false; authenticated(session); assert(!narrows());
+  static const struct { unsigned reason; bool local; } losses[] = { {4, true}, {15, false}, {7, false} };
+  for (unsigned i = 0; i < ARRAY_SIZE(losses); i++) {
+    status.state = NW_STA_UP; lose_link(losses[i].reason, losses[i].local); assert(!narrows()); /* it reconnects */
+  }
+  radio_cycle(); assert(narrows());                                /* wake */
+  struct nw_scan_want want = { .requested = 1, .channels = 1, .mhz = {5785} };
+  assert(!nw_wifi_menu_scan_channels((const u8 *)"abc", 3, &want) && ui.ssid_length == 32);
+  authenticated(session); clear_connection(NW_STA_IDLE);           /* it became active before the request left */
+  block_info = false; last_scan_length = 99; nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
+  assert(last_scan_length == 3 && !narrow.armed); scan_waiting = false; status.state = NW_STA_IDLE;
+  nw_wifi_disconnect(); nw_mainline_run(); nw_wifi_control_poll(); lx_pump(); assert(narrows()); /* explicit disconnect */
+  authenticated(session); clear_connection(NW_STA_IDLE);
+  nw_wifi_power(0); nw_wifi_power(1); nw_mainline_run(); assert(!narrows()); /* off and on before the worker ran */
+  radio_cycle(); assert(narrows());
+  nw_wifi_control_detach(session); nw_wifi_control_poll(); lx_pump(); assert(!narrows());
+  session = supplicant_attach(); clear_connection(NW_STA_IDLE); assert(!narrows()); /* restarted supplicant */
+  radio_cycle(); assert(!narrows());
+  nw_wifi_control_detach(session); nw_wifi_control_poll(); lx_pump();
+  puts("PASS: limited scans only for a stopped supplicant; link loss, boot, restart and pending joins stay full");
+}
 static void limited_menu_scan(struct net_device *dev) {
+  const uint64_t session = supplicant_attach(); authenticated(session); clear_connection(NW_STA_IDLE);
   struct wiphy *wiphy = dev->ieee80211_ptr->wiphy; struct nw_control_view done = {0};
   struct nw_wifi_events callbacks = {.scan_done = scan_completed}; nw_wifi_set_events(&callbacks);
   struct nw_scan_want want = { .requested = 1, .channels = 1, .names = 1, .mhz = {5785}, .name = {{7, "moshare"}} };
@@ -465,6 +519,7 @@ static void limited_menu_scan(struct net_device *dev) {
   assert(!nw_wifi_menu_scan_channels(NULL, 0, &want)); assert(!scan_plan(stale, &probe) && !probe.channels); memcpy(stale, ui.ssid, 32);
   assert(!nw_wifi_connect((const u8 *)"moshare", 7, NULL, "password", 8) && !scan_plan(stale, &probe));
   assert(nw_wifi_menu_scan_channels(NULL, 0, &want) == NW_MENU_CACHED); nw_wifi_disconnect(); memzero_explicit(&ui, sizeof(ui)); scan_ack_pending = false;
+  supplicant.stopped = session; /* the wiped request, as delivered */
   nw_wifi_scan_narrow_set(0); assert(!nw_wifi_menu_scan_channels(NULL, 0, &want) && !ui.ssid_length); memzero_explicit(&ui, sizeof(ui));
   scan_begin(NULL, 2, true, jiffies); event(NW_CONTROL_SCAN_DONE, 0, &done); nw_wifi_scan_narrow_set(1);
   struct nw_scan_narrow_stats s; nw_wifi_scan_narrow_stats_get(&s); assert(s.requested == 1 && s.scanned == 2 && s.missed == 3 && !s.owed);
@@ -475,6 +530,7 @@ static void limited_menu_scan(struct net_device *dev) {
   assert(status.state == NW_STA_UP); clear_connection(NW_STA_IDLE); menu_scan_after = 0;
   slept_ns = 0; note_sleep();
   cfg80211_bss_flush(wiphy); scan_snapshot(dev); assert(!bss_count);
+  nw_wifi_control_detach(session); nw_wifi_control_poll(); lx_pump();
   puts("PASS: limited menu scan, preserved cache ages, follow-up, stale markers, join, switch and connected state");
 }
 static void connected_menu_scan(void) {
@@ -582,6 +638,7 @@ int main(void) {
   cancel_scanner_join();
   notification_boundary(dev);
   passive_bss_lookup(dev, &channels[1]);
+  supplicant_ownership();
   limited_menu_scan(dev);
   connected_menu_scan();
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);

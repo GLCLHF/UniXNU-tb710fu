@@ -59,6 +59,7 @@ static void send_packet(struct nw_control_builder *b)
 }
 /* The kernel recognises the answer to a menu scan by the name it sent. */
 static int menu_scan; static unsigned menu_scans;
+static int link_loss, link_lost; static unsigned loss_scans;
 static const u8 marker[32] = "\0nw-scan-narrow/1\0\xffunixnu\x01\0\0\0\0\0\0";
 static int carries_marker(const struct nw_control_view *request)
 {
@@ -170,6 +171,15 @@ static void transmitted(const struct nw_control_view *request)
     if (m4_seen == 2) group_rekey();
   } else {
     assert(++rekey_seen == 1);
+    if (link_loss) {
+      /* Beacon loss or a deauthentication, then the unlimited menu scan the kernel sends. */
+      struct nw_control_builder b; u8 bytes[96]; link_lost = 1;
+      event_begin(&b, bytes, sizeof(bytes), NW_CONTROL_DISCONNECTED);
+      assert(!nw_control_put(&b, NW_CONTROL_ATTR_BSSID, ap, sizeof(ap)) && !nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, link_loss) &&
+             !nw_control_put_u32(&b, NW_CONTROL_ATTR_LOCAL_ONLY, link_loss == 4));
+      send_packet(&b);
+      event_begin(&b, bytes, sizeof(bytes), NW_CONTROL_SCAN_REQUEST); send_packet(&b); return;
+    }
     __atomic_store_n(&finished, 1, __ATOMIC_RELEASE);
   }
 }
@@ -321,11 +331,13 @@ static void *kernel(void *unused)
         /* A Settings join pins the frequency the kernel chose; the profile
          * autoselect installs has no such hint, so upstream scans every
          * channel, which is the behaviour that lets it find the AP after boot. */
-        if (autoselect) assert(bytes == 0);
+        if (link_lost) { loss_scans++; assert(bytes == 0); }
+        else if (autoselect) assert(bytes == 0);
         else assert(open_network ? bytes == 0 : (frequencies && bytes == 4 && WPA_GET_LE32(frequencies) == 5180));
       }
       event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_SCAN_DONE); send_packet(&b); break;
     case NW_CONTROL_AUTHENTICATE: {
+      if (link_lost) { __atomic_store_n(&finished, 1, __ATOMIC_RELEASE); break; }
       u8 frame[30] = {0xb0};
       os_memcpy(frame + 4, station, 6); os_memcpy(frame + 10, ap, 6); os_memcpy(frame + 16, ap, 6); frame[26] = 2;
       event_begin(&b, event_bytes, sizeof(event_bytes), NW_CONTROL_AUTH_FRAME);
@@ -416,6 +428,9 @@ static void power_on_keeps_the_link(void)
   /* Turning the radio off still has to release the association. */
   power_request(0);
   assert(supplicant->disconnected && supplicant->wpa_state == WPA_DISCONNECTED);
+  /* With a profile, radio-on leaves it stopped: it starts no scan by itself. */
+  power_request(1);
+  assert(supplicant->disconnected && !supplicant->scanning && !supplicant->current_ssid);
 }
 static void check_startup_off(void *unused, void *unused2)
 {
@@ -430,6 +445,7 @@ static void check(void *unused, void *unused2)
 {
   (void)unused; (void)unused2;
   if ((open_network && supplicant->wpa_state == WPA_COMPLETED) || __atomic_load_n(&finished, __ATOMIC_ACQUIRE)) {
+    if (link_loss) { assert(loss_scans == 1); passed = 1; eloop_terminate(); return; }
     if (menu_scan) { assert(menu_scans == 3 && !authorized); passed = 1; eloop_terminate(); return; }
     if (wrong_password) {
       assert(supplicant->wpa_state != WPA_COMPLETED && wrong_key_reports == 1 && m2_seen == 1);
@@ -473,6 +489,7 @@ int main(int argc, char **argv)
   assert(argc == 3); open_network = !strcmp(argv[2], "open"); wrong_password = !strcmp(argv[2], "wrong");
   if (!strcmp(argv[2], "mixed")) { rsn[7] = 2; gtk_len = 32; }
   boot_radio_on = !strcmp(argv[2], "boot-radio-on");
+  link_loss = !strcmp(argv[2], "beacon-loss") ? 4 : !strcmp(argv[2], "deauth-15") ? 15 : 0;
   menu_scan = !strcmp(argv[2], "menu-scan");
   boot_radio_off = !strcmp(argv[2], "boot-radio-off");
   int power_event_autoselect = !strcmp(argv[2], "autoselect");
@@ -503,7 +520,8 @@ int main(int argc, char **argv)
   assert(send(wake_fd, "x", 1, 0) == 1);
   pthread_join(thread, NULL); close(kernel_fd); close(wake_fd);
   assert(passed);
-  if (menu_scan) puts("supplicant: menu scan name returns unchanged and alone, and is absent from the next plain request passed");
+  if (link_loss) printf("supplicant: after a link loss (reason %d) the first unlimited menu scan reconnects passed\n", link_loss);
+  else if (menu_scan) puts("supplicant: menu scan name returns unchanged and alone, and is absent from the next plain request passed");
   else if (wrong_password) puts("supplicant: actual wrong passphrase produces an invalid M2 MIC; AP rejection reaches upstream WRONG_KEY decision and native failure report; no keys installed or port authorized passed");
   else if (boot_radio_off) puts("supplicant: queued radio-off takes precedence over startup INFO, with no profile or scan passed");
   else if (boot_radio_on) puts("supplicant: startup INFO with radio on and no power event selects the preferred network and completes the four-way handshake passed");

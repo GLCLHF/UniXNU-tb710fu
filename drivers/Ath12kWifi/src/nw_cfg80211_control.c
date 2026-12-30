@@ -31,6 +31,7 @@ void nw_cfg80211_set_reg_hooks(int (*sync_fn)(struct wiphy *wiphy), void (*reset
   reg_reset_hook = reset_fn;
 }
 struct net_device *nw_cfg80211_primary(void) { return primary; }
+uint64_t nw_cfg80211_owner(void) { return READ_ONCE(owner); }
 int nw_cfg80211_event_begin(struct nw_control_builder *b, void *bytes, size_t size, unsigned operation, int status) {
   /* The internal scanner accepts events but cannot perform a JOIN. Leave
    * the original request in the UI slot until the real daemon's INFO reply

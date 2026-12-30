@@ -19,6 +19,7 @@ struct nw_cfg80211_observer {
 void nw_cfg80211_observe(const struct nw_cfg80211_observer *observer);
 void nw_cfg80211_set_reg_hooks(int (*sync_fn)(struct wiphy *wiphy), void (*reset_fn)(void));
 struct net_device *nw_cfg80211_primary(void);
+uint64_t nw_cfg80211_owner(void); /* control session, 0 without one */
 /* Starting an attempt closes the old interface before changing its generation. */
 int nw_cfg80211_begin_attempt(void);
 int nw_cfg80211_set_power(int enabled);
