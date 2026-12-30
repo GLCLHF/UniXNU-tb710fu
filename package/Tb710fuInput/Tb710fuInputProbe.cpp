@@ -55,6 +55,7 @@ extern "C" void tb710fu_gop_sleep_resume(void) __attribute__((weak_import));
 extern "C" volatile uint32_t armcpu_sleep_deep[ARMCPU_SLEEP_DEEP_SLOTS];
 extern "C" unsigned int tb710fu_wake_ready;
 extern "C" unsigned int tb710fu_clamshell_hold;
+extern "C" void tb710fu_battery_power_mark(int wake, const char *reason) __attribute__((weak_import));
 #include <IOKit/IOLocks.h>
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void) __attribute__((weak_import));
 extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t address, uint32_t mask, uint32_t value) __attribute__((weak_import));
@@ -2611,8 +2612,10 @@ IOReturn standbyCapability(void *, void *, natural_t message, ::IOService *, voi
     if (message != kIOMessageSystemCapabilityChange || !argument ||
         size < sizeof(IOPMSystemCapabilityChangeParameters)) return kIOReturnSuccess;
     const auto *change = static_cast<const IOPMSystemCapabilityChangeParameters *>(argument);
-    if (!(change->changeFlags & kIOPMSystemCapabilityWillChange) ||
-        (change->fromCapabilities & kIOPMSystemCapabilityCPU) ||
+    if (!(change->changeFlags & kIOPMSystemCapabilityWillChange)) return kIOReturnSuccess;
+    if ((change->fromCapabilities & kIOPMSystemCapabilityCPU) && !(change->toCapabilities & kIOPMSystemCapabilityCPU) &&
+        tb710fu_battery_power_mark) tb710fu_battery_power_mark(0, "sleep");
+    if ((change->fromCapabilities & kIOPMSystemCapabilityCPU) ||
         !(change->toCapabilities & kIOPMSystemCapabilityCPU)) return kIOReturnSuccess;
     const auto &st = armcpu_sleep_stats;
     const uint32_t entries = st.entries;
@@ -2635,6 +2638,7 @@ IOReturn standbyCapability(void *, void *, natural_t message, ::IOService *, voi
     else if (__atomic_load_n(&gWakeByPower, __ATOMIC_ACQUIRE)) releaseCoverForPowerKey();
     if (auto *root = ::IOService::getPMRootDomain())
         root->claimSystemWakeEvent(gKeysDevice ? gKeysDevice : root, 1u, reason);
+    if (tb710fu_battery_power_mark) tb710fu_battery_power_mark(1, reason);
     return kIOReturnSuccess;
 }
 

@@ -25,6 +25,8 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #endif
 #include <kern/clock.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -80,35 +82,113 @@ volatile int32_t gBatteryTempDeciC = -1;
 volatile uint64_t gBatteryTempMach = 0;
 
 struct PdTraceEntry {
+    uint64_t wall_s;
     uint32_t uptime_s;
-    int32_t usb_mv, usb_ma, bat_ma;
+    int32_t usb_mv, usb_ma, usb_max_ma, limit_ma, bat_ma;
     int16_t pct;
     int8_t ext, chg, adap, susp;
     uint32_t ucsi_st, ucsi_rdo;
+    char mark[16];  // empty for a reading, else "sleep" or the wake reason
 };
-constexpr unsigned kPdTraceSize = 32u;
+constexpr unsigned kPdTraceSize = 128u;
 PdTraceEntry gPdTrace[kPdTraceSize];
 unsigned gPdTraceHead = 0u, gPdTraceCount = 0u;
 
-void recordPdTraceLocked(const Tb710fuBatterySnapshot &s, uint32_t ucsi_st, uint32_t ucsi_rdo)
+uint32_t uptimeS()
 {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    const uint32_t sec = static_cast<uint32_t>(ns / 1000000000ULL);
-    if (gPdTraceCount > 0u) {
-        const auto &prev = gPdTrace[(gPdTraceHead + kPdTraceSize - 1u) % kPdTraceSize];
-        if (prev.ext == (s.external ? 1 : 0) && prev.chg == (s.charging ? 1 : 0) &&
-            prev.adap == static_cast<int8_t>(s.adapter_type) && prev.susp == static_cast<int8_t>(s.input_suspended) &&
-            prev.ucsi_st == ucsi_st && prev.ucsi_rdo == ucsi_rdo && prev.usb_mv / 1000 == s.adapter_mv / 1000 &&
-            (sec - prev.uptime_s) < 60u) return;
-    }
-    auto &e = gPdTrace[gPdTraceHead];
-    e.uptime_s = sec; e.usb_mv = s.adapter_mv; e.usb_ma = s.adapter_ma; e.bat_ma = s.current_ma;
+    return static_cast<uint32_t>(ns / 1000000000ULL);
+}
+
+uint64_t wallS()
+{
+    clock_sec_t sec = 0;
+    clock_usec_t usec = 0;
+    clock_get_calendar_microtime(&sec, &usec);
+    return sec;
+}
+
+void appendPdTraceLocked(const PdTraceEntry &entry)
+{
+    gPdTrace[gPdTraceHead] = entry;
+    gPdTraceHead = (gPdTraceHead + 1u) % kPdTraceSize;
+    if (gPdTraceCount < kPdTraceSize) ++gPdTraceCount;
+}
+
+void recordPdTraceLocked(const Tb710fuBatterySnapshot &s, uint32_t ucsi_st, uint32_t ucsi_rdo, uint64_t wall)
+{
+    PdTraceEntry e = {};
+    e.wall_s = wall; e.uptime_s = uptimeS();
+    e.usb_mv = s.adapter_mv; e.usb_ma = s.adapter_ma; e.bat_ma = s.current_ma;
+    e.usb_max_ma = s.usb_max_ua >= 0 ? s.usb_max_ua / 1000 : -1; e.limit_ma = s.ctrl_limit_ua / 1000;
     e.pct = static_cast<int16_t>(s.percent); e.ext = s.external ? 1 : 0; e.chg = s.charging ? 1 : 0;
     e.adap = static_cast<int8_t>(s.adapter_type); e.susp = static_cast<int8_t>(s.input_suspended);
     e.ucsi_st = ucsi_st; e.ucsi_rdo = ucsi_rdo;
-    gPdTraceHead = (gPdTraceHead + 1u) % kPdTraceSize;
-    if (gPdTraceCount < kPdTraceSize) ++gPdTraceCount;
+    if (gPdTraceCount > 0u) {
+        const auto &prev = gPdTrace[(gPdTraceHead + kPdTraceSize - 1u) % kPdTraceSize];
+        if (!prev.mark[0] && prev.ext == e.ext && prev.chg == e.chg && prev.adap == e.adap && prev.susp == e.susp &&
+            prev.ucsi_st == ucsi_st && prev.ucsi_rdo == ucsi_rdo && prev.usb_mv / 1000 == e.usb_mv / 1000 &&
+            prev.limit_ma == e.limit_ma && prev.usb_max_ma == e.usb_max_ma &&
+            (e.uptime_s - prev.uptime_s) < 60u) return;
+    }
+    appendPdTraceLocked(e);
+}
+
+// The newest `max` entries, oldest first.
+unsigned copyPdTrace(PdTraceEntry *out, unsigned max)
+{
+    IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE);
+    if (!lock) return 0;
+    IOSimpleLockLock(lock);
+    const unsigned count = gPdTraceCount < max ? gPdTraceCount : max;
+    for (unsigned i = 0u; i < count; ++i) out[i] = gPdTrace[(gPdTraceHead + kPdTraceSize - count + i) % kPdTraceSize];
+    IOSimpleLockUnlock(lock);
+    return count;
+}
+
+int formatPdTrace(const PdTraceEntry &e, char *out, size_t size)
+{
+    if (e.mark[0]) return snprintf(out, size, "wall=%llu t=%us mark=%s", e.wall_s, e.uptime_s, e.mark);
+    return snprintf(out, size,
+        "wall=%llu t=%us ext=%d chg=%d adap=%d susp=%d usb=%dmV/%dmA max=%dmA limit=%dmA bat=%dmA pct=%d ucsi=%08x rdo=%08x",
+        e.wall_s, e.uptime_s, e.ext, e.chg, e.adap, e.susp, e.usb_mv, e.usb_ma, e.usb_max_ma, e.limit_ma, e.bat_ma,
+        e.pct, e.ucsi_st, e.ucsi_rdo);
+}
+
+int chargeTraceSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    const size_t bytes = kPdTraceSize * sizeof(PdTraceEntry);
+    auto *entries = static_cast<PdTraceEntry *>(IOMallocData(bytes));
+    if (!entries) return ENOMEM;
+    const unsigned count = copyPdTrace(entries, kPdTraceSize);
+    int error = 0;
+    for (unsigned i = 0u; i < count && !error; ++i) {
+        char line[256];
+        int length = formatPdTrace(entries[i], line, sizeof(line) - 1u);
+        if (length < 0) continue;
+        if (length > static_cast<int>(sizeof(line)) - 2) length = static_cast<int>(sizeof(line)) - 2;
+        line[length++] = '\n';
+        error = SYSCTL_OUT(req, line, static_cast<size_t>(length));
+    }
+    IOFreeData(entries, bytes);
+    return error ? error : SYSCTL_OUT(req, "", 1);
+}
+
+struct sysctl_oid gChargeTraceOid;
+
+void registerChargeTrace()
+{
+    auto &oid = gChargeTraceOid;
+    oid.oid_parent = &sysctl__kern_children;
+    oid.oid_number = OID_AUTO;
+    oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oid.oid_name = "tb710fu_charge_trace";
+    oid.oid_handler = chargeTraceSysctl;
+    oid.oid_fmt = "A";
+    oid.oid_descr = "TB710FU charger readings on change, with sleep and wake marks";
+    oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oid);
 }
 
 bool hasSampleFields(uint32_t valid, uint32_t fields)
@@ -307,9 +387,10 @@ class Tb710fuBattery : public IOPMPowerSource {
         }
         if (IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE)) {
             const PowerSample sample = {s, bm.valid, bm.cycles_done, sampleMach};
+            const uint64_t wall = wallS();
             IOSimpleLockLock(lock);
             gPowerSample = sample;
-            recordPdTraceLocked(s, ucsi.status_valid ? ucsi.status : 0u, ucsi.status_valid ? ucsi.rdo : 0u);
+            recordPdTraceLocked(s, ucsi.status_valid ? ucsi.status : 0u, ucsi.status_valid ? ucsi.rdo : 0u, wall);
             IOSimpleLockUnlock(lock);
         }
         setBatteryInstalled(s.present);
@@ -644,6 +725,21 @@ extern "C" int tb710fu_battery_temp_deci_c(void)
     return static_cast<int>(__atomic_load_n(&gBatteryTempDeciC, __ATOMIC_RELAXED));
 }
 
+// From the standby driver's power notification, thread context.
+extern "C" void tb710fu_battery_power_mark(int wake, const char *reason)
+{
+    IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    PdTraceEntry e = {};
+    e.wall_s = wallS();
+    e.uptime_s = uptimeS();
+    if (wake) snprintf(e.mark, sizeof(e.mark), "wake:%s", reason);
+    else strlcpy(e.mark, reason, sizeof(e.mark));
+    IOSimpleLockLock(lock);
+    appendPdTraceLocked(e);
+    IOSimpleLockUnlock(lock);
+}
+
 extern "C" void tb710fu_battery_report(void)
 {
     IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE);
@@ -681,19 +777,11 @@ extern "C" void tb710fu_battery_report(void)
     }
     printf("TB710FU batt-raw: pct=%d cap=%d full=%d des=%d valid=%08x\n",
            s.percent, native_battery_raw[0], s.full_mah, s.design_mah, sample.valid);
-    PdTraceEntry snap[kPdTraceSize];
-    unsigned cnt = 0u, head = 0u;
-    if (IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE)) {
-        IOSimpleLockLock(lock);
-        cnt = gPdTraceCount; head = gPdTraceHead;
-        for (unsigned i = 0u; i < cnt; ++i) snap[i] = gPdTrace[(head + kPdTraceSize - cnt + i) % kPdTraceSize];
-        IOSimpleLockUnlock(lock);
-    }
-    const unsigned show = cnt > 16u ? 16u : cnt;
-    for (unsigned i = cnt - show; i < cnt; ++i) {
-        const auto &e = snap[i];
-        printf("TB710FU pd-trace[%u]: t=%us ext=%d chg=%d adap=%d susp=%d usb=%dmV/%dmA bat=%dmA pct=%d ucsi=%08x rdo=%08x\n",
-               i, e.uptime_s, e.ext, e.chg, e.adap, e.susp, e.usb_mv, e.usb_ma, e.bat_ma, e.pct, e.ucsi_st, e.ucsi_rdo);
+    PdTraceEntry snap[16];
+    const unsigned count = copyPdTrace(snap, 16u);
+    for (unsigned i = 0u; i < count; ++i) {
+        char line[256];
+        if (formatPdTrace(snap[i], line, sizeof(line)) > 0) printf("TB710FU pd-trace[%u]: %s\n", i, line);
     }
 }
 
@@ -720,5 +808,6 @@ extern "C" void tb710fu_battery_start(void)
         battery->release();
         return;
     }
+    registerChargeTrace();
     battery->release();  // the platform's attachment keeps it
 }
