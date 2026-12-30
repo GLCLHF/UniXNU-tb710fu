@@ -28,7 +28,7 @@ SOURCES = [PACKAGE / name for name in (
     'Tb710fuWifiBoard.c', 'Tb710fuWifiMhi.c', 'Tb710fuWifiManifest.c', 'Tb710fuWifiProto.c')]
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuWifiRegs.h', 'Tb710fuWifiBoard.h', 'Tb710fuWifiMhi.h', 'Tb710fuWifiManifest.h',
-    'Tb710fuWifiProto.h', 'Tb710fuWifiFirmware.h', 'Tb710fuWifiPcieTables.h')]
+    'Tb710fuWifiProto.h', 'Tb710fuWifiFirmware.h', 'Tb710fuWifiPcieTables.h', 'Tb710fuWifiSleep.h')]
 CFLAGS = ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror']
 
 
@@ -105,6 +105,14 @@ def main():
     if not report['scan_request']['ok']:
         failures.append(f'scan request test failed:\n{scan.stdout[-6000:]}')
 
+    sleep_binary = work / 'sleep_test'
+    sleep = run(compiler + CFLAGS + include + [str(PACKAGE / 'tests/sleep_test.c'), '-o', str(sleep_binary)])
+    if not sleep.returncode:
+        sleep = run([str(sleep_binary)])
+    report['sleep'] = {'ok': sleep.returncode == 0 and 'PASS' in sleep.stdout, 'log': sleep.stdout[-4000:]}
+    if not report['sleep']['ok']:
+        failures.append(f'sleep test failed:\n{sleep.stdout[-6000:]}')
+
     report['headers'] = header_runs
     report['failures'] = failures
     report['result'] = 'PASS' if not failures else 'FAIL'
@@ -118,6 +126,7 @@ def main():
         else:
             print(report['run']['log'].strip())
             print(report['scan_request']['log'].strip())
+            print(report['sleep']['log'].strip())
             print(f'PASS ({report["compiler"]})')
     return 0 if not failures else 1
 

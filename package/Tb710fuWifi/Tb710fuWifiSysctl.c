@@ -7,6 +7,10 @@
 
 #include "nw_abi.h"
 
+int tb710fu_wifi_sleep_keep_get(void);
+void tb710fu_wifi_sleep_keep_set(int keep);
+void tb710fu_wifi_sleep_stats_get(uint32_t out[4]);
+
 /* 0 (default): every scan visits all channels. 1: menu scans visit the
  * channels macOS asked for while the supplicant is stopped, as after wake.
  * Takes effect with the next scan. */
@@ -38,6 +42,35 @@ static int tb710fu_wifi_country_hold_sysctl SYSCTL_HANDLER_ARGS
     return 0;
 }
 
+/* 0 (default): the radio goes off at every system sleep. 1: an established link
+ * stays up, unless kern.tb710fu_sleep_deep is set. Read when a sleep begins. */
+static int tb710fu_wifi_sleep_keep_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)arg1;
+    (void)arg2;
+    int value = tb710fu_wifi_sleep_keep_get();
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value != 0 && value != 1) return EINVAL;
+    tb710fu_wifi_sleep_keep_set(value);
+    return 0;
+}
+
+/* The last four are what the firmware offers for a later, fuller version. */
+static int tb710fu_wifi_sleep_status_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    uint32_t s[4];
+    char text[160];
+    tb710fu_wifi_sleep_stats_get(s);
+    snprintf(text, sizeof(text), "enabled=%d kept=%u lost=%u slept_ms=%u wow=%u arp=%u gtk=%u keepalive=%u",
+             tb710fu_wifi_sleep_keep_get(), s[0], s[1], s[2],
+             s[3] & 1u, (s[3] >> 1) & 1u, (s[3] >> 2) & 1u, (s[3] >> 3) & 1u);
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+
 static int tb710fu_wifi_scan_status_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp;
@@ -58,6 +91,12 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_scan_narrow, CTLTYPE_INT | CTLFLAG_RW 
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_country_hold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, tb710fu_wifi_country_hold_sysctl, "I", "Hold back the Wi-Fi firmware country scan after a wake");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_sleep_keep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, tb710fu_wifi_sleep_keep_sysctl, "I", "Keep an established Wi-Fi link through system sleep");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_sleep_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, tb710fu_wifi_sleep_status_sysctl, "A", "Wi-Fi links kept through sleep and firmware sleep services");
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_scan_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, tb710fu_wifi_scan_status_sysctl, "A", "Last requested and scanned Wi-Fi channel counts");

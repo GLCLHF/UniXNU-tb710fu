@@ -95,6 +95,13 @@ void nw_wifi_country_stats_get(uint32_t *sent, uint32_t *done, uint32_t *held) {
   *held = __atomic_load_n(&country.held, __ATOMIC_RELAXED);
 }
 
+uint32_t nw_wifi_sleep_services(void) {
+  if (!g_hw) return 0;
+  const unsigned long *map = ath12k_ah_to_ar(g_hw->priv, 0)->ab->wmi_ab.svc_map;
+  return !!test_bit(WMI_TLV_SERVICE_WOW, map) | !!test_bit(WMI_TLV_SERVICE_ARPNS_OFFLOAD, map) << 1 |
+    !!test_bit(WMI_TLV_SERVICE_GTK_OFFLOAD, map) << 2 | !!test_bit(WMI_TLV_SERVICE_STA_KEEP_ALIVE, map) << 3;
+}
+
 static void reset_channel_sync(void) {
   nw_scan_reset(&channel_sync);
 }
