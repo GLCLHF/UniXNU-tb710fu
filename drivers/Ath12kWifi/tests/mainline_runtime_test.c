@@ -594,6 +594,11 @@ static void reused_scan(struct net_device *dev) {
   FULL(true, 0); join_waiting = true;
   assert(nw_wifi_menu_scan_channels(NULL, 0, &any) == NW_MENU_CACHED); join_waiting = false;
   clear_connection(NW_STA_IDLE); REAL(nw_wifi_menu_scan_channels(NULL, 0, &any)); /* a join or a link ended since */
+  FULL(true, 0); REUSED(&any);
+  assert(!nw_wifi_connect((const u8 *)"reuse", 5, NULL, NULL, 0)); nw_wifi_disconnect(); memzero_explicit(&ui, sizeof(ui));
+  join_waiting = false; status.state = NW_STA_IDLE;
+  FULL(true, 0); REAL(nw_wifi_menu_scan_channels(NULL, 0, &any)); /* a retry after a failed join */
+  radio_cycle(); memzero_explicit(&ui, sizeof(ui)); status.state = NW_STA_IDLE; FULL(true, 0); REUSED(&any); /* the next wake */
 #undef REAL
 #undef REUSED
 #undef FULL

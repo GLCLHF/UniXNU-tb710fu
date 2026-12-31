@@ -44,6 +44,7 @@ static uint32_t reuse_count;
 static u64 full_snapshot_ms;
 #define REUSE_MAX 2 /* answers per full scan: the repeats seen after a wake */
 static unsigned reuse_run;
+static bool reuse_open; /* from radio on to the first join: retries after a failed one want new results */
 static struct nw_scan_narrow narrow;
 static struct nw_bss_info *bss_spare; /* to merge an older snapshot; allocated on first use */
 static bool spare_tried, sleep_tracked;
@@ -414,7 +415,7 @@ int nw_mainline_init(void) {
   bsses = kcalloc(UI_BSS_MAX, sizeof(*bsses), GFP_KERNEL);
   if (!bsses) return -ENOMEM;
   memset(&supplicant, 0, sizeof(supplicant)); memset(&narrow, 0, sizeof(narrow)); memset(&scan_ssid, 0, sizeof(scan_ssid));
-  slept_ms = clock_lead_ms = 0; spare_tried = sleep_tracked = refused_once = false;
+  slept_ms = clock_lead_ms = 0; spare_tried = sleep_tracked = refused_once = false; reuse_open = true;
   const struct nw_cfg80211_observer callbacks = { .ready = ready, .event = event, .channels = update_channels, .attempt = note_attempt,
     .scan_plan = scan_plan, .scan_begin = scan_begin };
   nw_cfg80211_observe(&callbacks);
@@ -429,7 +430,7 @@ static bool in_snapshot(const u8 *ssid, size_t length) {
  * scan, and so does one whose names are all missing from the snapshot. */
 static bool reusable(const u8 *ssid, size_t length, const struct nw_scan_want *want) {
   const u64 now = lx_boottime_ns() / 1000000ULL;
-  if (!full_snapshot_ms || !bss_count || reuse_run >= REUSE_MAX || !want || !want->channels || now < full_snapshot_ms ||
+  if (!reuse_open || !full_snapshot_ms || !bss_count || reuse_run >= REUSE_MAX || !want || !want->channels || now < full_snapshot_ms ||
       now - full_snapshot_ms >= 1000ULL * (unsigned)nw_wifi_scan_reuse_get()) return false;
   if (length && !in_snapshot(ssid, length)) return false;
   for (unsigned i = 0; i < want->names; i++)
@@ -525,6 +526,7 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
     ui.frequency = 0;
   memset(&missed_hint, 0, sizeof(missed_hint));
   if (password) { ui.password_length = password_length; memcpy(ui.password, password, password_length); }
+  reuse_open = false;
   clear_connection(NW_STA_AUTH); status.ssid_len = length; memcpy(status.ssid, ssid, length); epoch++;
   join_waiting = true; join_deadline = lx_now_ms() + 30000; join_attempts = 0;
   lx_shared_spin_unlock(&boundary_lock); return 0;
@@ -560,7 +562,7 @@ void nw_wifi_power(int enabled) {
     return;
   }
   if (changed) {
-    radio.transition = true;
+    radio.transition = true; reuse_open = !!enabled;
     memset(&missed_hint, 0, sizeof(missed_hint));
     memzero_explicit(&ui, sizeof(ui));
     join_waiting = false; join_attempts = 0;
