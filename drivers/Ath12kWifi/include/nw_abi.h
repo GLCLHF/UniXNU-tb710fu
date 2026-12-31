@@ -95,7 +95,7 @@ struct nw_wifi_events {
 };
 void nw_wifi_set_events(const struct nw_wifi_events *ev);
 int nw_wifi_scan(const uint8_t *ssid, size_t len);                       /* ssid may be NULL (all networks) */
-enum { NW_MENU_CACHED = 1 }; /* Distinct from negative platform-specific errno values. */
+enum { NW_MENU_CACHED = 1, NW_MENU_REUSED = 2 }; /* Distinct from negative platform-specific errno values. */
 int nw_wifi_menu_scan(const uint8_t *ssid, size_t len);
 /* The same with the caller's channels; want may be NULL. Only an idle station narrows. */
 int nw_wifi_menu_scan_channels(const uint8_t *ssid, size_t len, const struct nw_scan_want *want);
@@ -109,6 +109,11 @@ void nw_wifi_scan_narrow_stats_get(struct nw_scan_narrow_stats *out);
 /* Worker only, after READY. Bits 0-3: WoW, ARP/NS, GTK rekey and keepalive offload. */
 uint32_t nw_wifi_sleep_services(void);
 void nw_wifi_link_probe(void);                    /* worker only: ask the access point whether the link still exists */
+/* Seconds for which a finished full scan answers further menu scans while not
+ * connected, 0 for never. No lock; may be called before the module starts. */
+void nw_wifi_scan_reuse_set(int seconds);
+int nw_wifi_scan_reuse_get(void);
+uint32_t nw_wifi_scan_reuse_count(void);
 void nw_wifi_country_hold_set(int enabled);
 int nw_wifi_country_hold_get(void);
 void nw_wifi_country_stats_get(uint32_t *sent, uint32_t *done, uint32_t *held);

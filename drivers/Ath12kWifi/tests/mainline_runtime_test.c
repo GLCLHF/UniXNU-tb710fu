@@ -561,6 +561,36 @@ static void refused_scan(void) {
   assert(!nw_wifi_menu_scan(NULL, 0)); memzero_explicit(&ui, sizeof(ui)); scan_waiting = false; bss_count = 0;
   puts("PASS: a refused scan answers its caller at once");
 }
+/* Requests right after a full scan are answered from it, for a bounded time. */
+static void reused_scan(struct net_device *dev) {
+  struct nw_control_view view = {0}; struct wiphy *wiphy = dev->ieee80211_ptr->wiphy;
+  struct nw_wifi_events callbacks = {.scan_done = scan_completed}; nw_wifi_set_events(&callbacks);
+  radio_cycle(); memzero_explicit(&ui, sizeof(ui)); scan_waiting = false; status.state = NW_STA_IDLE;
+#define REAL(expression) do { assert(!(expression) && scan_waiting && ui.operation == NW_CONTROL_SCAN_REQUEST); \
+    memzero_explicit(&ui, sizeof(ui)); scan_waiting = false; } while (0)
+#define FULL(complete, result) do { hear(wiphy, 5785, 9, "reuse"); scan_begin(NULL, 40, complete, jiffies); \
+    event(NW_CONTROL_SCAN_DONE, result, &view); } while (0)
+  FULL(true, 0); assert(bss_count);
+  REAL(nw_wifi_menu_scan(NULL, 0));                       /* off by default */
+  nw_wifi_scan_reuse_set(5); const uint32_t count = nw_wifi_scan_reuse_count();
+  assert(nw_wifi_menu_scan(NULL, 0) == NW_MENU_REUSED && !scan_waiting && !ui.operation);
+  assert(nw_wifi_menu_scan((const u8 *)"reuse", 5) == NW_MENU_REUSED && nw_wifi_scan_reuse_count() == count + 2);
+  REAL(nw_wifi_menu_scan((const u8 *)"other", 5));        /* a name the scan did not hear */
+  REAL(nw_wifi_scan(NULL, 0));                            /* not a macOS request */
+  advance(4999); assert(nw_wifi_menu_scan(NULL, 0) == NW_MENU_REUSED);
+  advance(1); REAL(nw_wifi_menu_scan(NULL, 0));           /* answers did not renew it */
+  FULL(false, 0); REAL(nw_wifi_menu_scan(NULL, 0));       /* some channels were left out */
+  FULL(true, 0); FULL(true, NW_CONTROL_DRIVER_FAILED);    /* an aborted scan leaves the last one */
+  assert(nw_wifi_menu_scan(NULL, 0) == NW_MENU_REUSED);
+  radio_cycle(); memzero_explicit(&ui, sizeof(ui)); status.state = NW_STA_IDLE;
+  REAL(nw_wifi_menu_scan(NULL, 0));                       /* from before the radio went off, as after a sleep */
+  FULL(true, 0); join_waiting = true;
+  assert(nw_wifi_menu_scan(NULL, 0) == NW_MENU_CACHED); join_waiting = false;
+#undef REAL
+#undef FULL
+  nw_wifi_scan_reuse_set(0); radio_cycle(); memzero_explicit(&ui, sizeof(ui)); bss_count = 0;
+  puts("PASS: a full scan answers the requests right behind it, never older or partial ones");
+}
 /* Harmless without a link, with the radio off, and for a link mac80211 no longer has. */
 static void link_probe(struct net_device *dev) {
   radio_cycle(); nw_wifi_link_probe();
@@ -677,6 +707,7 @@ int main(void) {
   supplicant_ownership();
   limited_menu_scan(dev);
   refused_scan();
+  reused_scan(dev);
   link_probe(dev);
   connected_menu_scan();
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);

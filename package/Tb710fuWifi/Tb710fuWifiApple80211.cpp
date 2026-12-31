@@ -704,14 +704,16 @@ int apple80211(bool set, apple80211req &rq) {
         return 0;
       }
       int result = nw_wifi_menu_scan_channels(ssidLength && ssidLength <= 32 ? ssid : nullptr, ssidLength <= 32 ? ssidLength : 0, &want);
-      if (result == NW_MENU_CACHED) {
+      if (result == NW_MENU_CACHED || result == NW_MENU_REUSED) {
         expected = ScanRadio;
         if (!__atomic_compare_exchange_n(&gScanning, &expected, ScanCached, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
           return 0;
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         if (!gCachedScan) { cached_scan_done(nullptr, nullptr); return 0; }
-        static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
-        gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+        static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u %s: answered from the cache", answered, result == NW_MENU_REUSED ? "right after a full one" : "while joined");
+        // Repeats are bounded by the age of the reused scan, so that answer need not take as long.
+        const uint32_t delay = result == NW_MENU_REUSED ? 200 : 2000;
+        gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(delay, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
       if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
       tb710fu_wifi_scan_retry_disarm();
       gScanCursor = 0; gResultsShown = 0;
