@@ -2418,6 +2418,8 @@ Tb710fuChargerTrust gChargerTrust;  // key thread only
 Tb710fuChargerHold gChargerHold;
 Tb710fuChargerSession gCharger;
 uint32_t gChargeDark;               // the charging assertion holds a dark wake and the governors run again
+uint32_t gFullWake = 1u;            // the display capability is up
+uint32_t gSleepGoing;               // from the loss of the CPU capability to the next wake
 uint32_t gChargerUser;              // the user woke the tablet since the last sleep wait
 uint32_t gChargerAsks, gChargerBlockedS;
 int32_t gTypecApid = -1;            // -2: this arbiter does not list the block
@@ -2535,12 +2537,31 @@ bool chargeAwakeHeld()
 
 // Key thread, once a second. WillSleep paused the CPU and GPU governors, and with them the thermal
 // reports, but a held charging dark wake can last for hours.
-void checkChargeDark()
+void checkChargeDark(uint64_t now)
 {
-    if (!__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) || gCharger.isDark() || !chargeAwakeHeld()) return;
-    __atomic_store_n(&gChargeDark, 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
-    TB710FU_LOG("standby: charging, staying in dark wake (cover=%d)\n", coverPinClosed() ? 1 : 0);
+    if (gCharger.isDark() || !chargeAwakeHeld() || __atomic_load_n(&gSleepGoing, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gChargeDark, 1u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&gSleepGoing, __ATOMIC_SEQ_CST)) {  // the CPUs are about to stop after all
+            __atomic_store_n(&gChargeDark, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+            return;
+        }
+        TB710FU_LOG("standby: charging, staying in dark wake (cover=%d)\n", coverPinClosed() ? 1 : 0);
+    }
+    if (__atomic_load_n(&gFullWake, __ATOMIC_ACQUIRE)) return;
+    // The cover may close, or the hold may start, after the system went dark.
+    if (__atomic_load_n(&gCoverClosed, __ATOMIC_ACQUIRE) == 1 && tb710fu_backlight_is_off())
+        __atomic_store_n(&tb710fu_panel_hold, 1u, __ATOMIC_RELEASE);
+    // The root domain sleeps in spite of the assertion during a thermal warning, but only when asked.
+    static uint64_t askedNs;
+    auto *root = ::IOService::getPMRootDomain();
+    if (root && (!askedNs || now - askedNs >= 60000000000ull) && thermalWarning(root)) {
+        askedNs = now;
+        TB710FU_LOG("standby: too warm in a charging dark wake, requesting sleep\n");
+        (void)root->receivePowerNotification(kIOPMSleepNow);
+    }
 }
 
 void prepareStandby()
@@ -2798,10 +2819,12 @@ IOReturn standbyCapability(void *, void *, natural_t message, ::IOService *, voi
     static_assert(kIOPMSystemCapabilityCPU == Tb710fuChargerSession::kCpu &&
                   kIOPMSystemCapabilityGraphics == Tb710fuChargerSession::kGraphics, "capability bits");
     CapabilityIo io;
+    __atomic_store_n(&gFullWake, (change->toCapabilities & kIOPMSystemCapabilityGraphics) ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSleepGoing, (change->toCapabilities & kIOPMSystemCapabilityCPU) ? 0u : 1u, __ATOMIC_SEQ_CST);
     // General clients get no second WillSleep when a held charging dark wake goes to sleep. The panel
     // and the USB console are still suspended from the first one.
     if ((change->fromCapabilities & kIOPMSystemCapabilityCPU) && !(change->toCapabilities & kIOPMSystemCapabilityCPU) &&
-        __atomic_exchange_n(&gChargeDark, 0u, __ATOMIC_ACQ_REL)) {
+        __atomic_exchange_n(&gChargeDark, 0u, __ATOMIC_SEQ_CST)) {
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
         if (tb710fu_cpufreq_sleep_quiesce) tb710fu_cpufreq_sleep_quiesce();
     }
@@ -2848,12 +2871,12 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         if (tb710fu_cpufreq_sleep_quiesce) tb710fu_cpufreq_sleep_quiesce();
         // Only HIBERNATION kernels publish the sleep type; 2 is kIOPMSleepTypeNormalSleep.
         if (root) root->setProperty("IOPMSystemSleepType", 2ull, 32u);
+        // Apps keep running in a held dark wake; only the user may light the panel under a closed cover.
+        if (chargeAwakeHeld() && coverPinClosed()) __atomic_store_n(&tb710fu_panel_hold, 1u, __ATOMIC_RELEASE);
         (void)tb710fu_backlight_power(false);
         if (tb710fu_gop_sleep_suspend && tb710fu_backlight_is_off()) tb710fu_gop_sleep_suspend();
         // The display-off command reaches the touch controller too, whether or not a real sleep follows.
         __atomic_store_n(&gTouchResume, 1u, __ATOMIC_RELEASE);
-        // Apps keep running in a held dark wake; only the user may light the panel under a closed cover.
-        if (chargeAwakeHeld() && coverPinClosed()) __atomic_store_n(&tb710fu_panel_hold, 1u, __ATOMIC_RELEASE);
         if (tb710fu_cdc_sleep_suspend) tb710fu_cdc_sleep_suspend();
         readRpmhStats(gRpmhBefore);
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
@@ -2867,7 +2890,8 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     } else if (message == kIOMessageSystemWillPowerOn) {
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
     } else if (message == kIOMessageSystemHasPoweredOn) {
-        __atomic_store_n(&gChargeDark, 0u, __ATOMIC_RELEASE);
+        // Out of a held dark wake the wake flags are those of an older sleep; the key thread has lit the panel.
+        const bool chargeDark = __atomic_exchange_n(&gChargeDark, 0u, __ATOMIC_ACQ_REL) != 0u;
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         const auto &st = armcpu_sleep_stats;
@@ -2880,7 +2904,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
                     st.cpu_off_failures);
         const bool coverClosedNow = (gCoverPin.va != 0u) &&
                                     ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
-        if (!charger && (power || ((cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow)) && root) {
+        if (!chargeDark && !charger && (power || ((cover || st.last_reason == ArmcpuWakeSource) && !coverClosedNow)) && root) {
             (void)tb710fu_backlight_power(true);
             root->requestUserActive(gKeysDevice, cover ? "HallCover" : "PowerButton");
         }
@@ -3080,12 +3104,12 @@ void keys_loop(void)
         }
         if (now >= chargerCapNs) {
             chargerCapNs = now + 1000000000ull;
-            checkChargeDark();
+            checkChargeDark(now);
             checkChargerCap(now, __atomic_load_n(&gCoverClosed, __ATOMIC_ACQUIRE) == 1 && !coverPinClosed());
         }
         // A full wake lights the panel, but not under a closed cover.
         if (__atomic_load_n(&tb710fu_panel_hold, __ATOMIC_ACQUIRE) && !gCharger.isDark() &&
-            __atomic_load_n(&gCoverClosed, __ATOMIC_ACQUIRE) != 1) {
+            __atomic_load_n(&gCoverClosed, __ATOMIC_ACQUIRE) != 1 && !coverPinClosed()) {
             __atomic_store_n(&tb710fu_panel_hold, 0u, __ATOMIC_RELEASE);
             (void)tb710fu_backlight_power(true);
         }

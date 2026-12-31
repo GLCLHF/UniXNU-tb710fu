@@ -425,6 +425,25 @@ class Tb710fuBattery : public IOPMPowerSource {
         Tb710fuBattery *self = OSDynamicCast(Tb710fuBattery, owner);
         if (self && self->wasUp) self->publish();
     }
+    // The link died while a loss was hidden: nothing will confirm it any more, so report it now.
+    void endDip() {
+        dipTimer->cancelTimeout();
+        if (dip.losing && published) {
+            setExternalConnected(false);
+            setExternalChargeCapable(false);
+            setIsCharging(false);
+            flag("AppleRawExternalConnected", false);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+                root->receivePowerNotification(1u << 18);  // kIOPMSetACAdaptorConnected, as in publish()
+                rootAcSent = 0;
+            }
+#endif
+            lastNotified.valid = false;
+            updateStatus();
+        }
+        dip = {};
+    }
     void publish() {
         Tb710fuBatterySnapshot s = {};
         tb710fu_battmgr_snapshot(&bm, &s);
@@ -445,7 +464,8 @@ class Tb710fuBattery : public IOPMPowerSource {
         const Tb710fuChargeAwake::Input source = {
             .external = s.external != 0, .sourceKnown = s.adapter_mv > 0 && s.usb_max_ua > 0,
             .full = s.fully_charged != 0, .critical = s.critical && s.charge_known, .chargeKnown = s.charge_known != 0,
-            .tempValid = s.temperature_valid != 0, .type = s.adapter_type, .watts = adapterWatts,
+            .tempValid = s.temperature_valid != 0,
+            .charging = s.charging || (s.battery_power_valid && s.current_ma > 0), .type = s.adapter_type, .watts = adapterWatts,
             .percent = s.percent, .tempDeciC = (s.temperature + (s.temperature >= 0 ? 5 : -5)) / 10,
         };
         awake.observe(source, uptimeNs());
@@ -461,7 +481,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         // Everything above keeps the raw reading; macOS keeps the previous one during a short loss.
         const uint64_t dipNow = uptimeNs();
         const bool hidden = dip.hide(s.external_known != 0, s.external != 0, dipNow);
-        if (const uint64_t left = dip.leftNs(dipNow)) dipTimer->setTimeoutMS((uint32_t)(left / 1000000u) + 1u);
+        if (hidden) dipTimer->setTimeoutMS((uint32_t)(dip.leftNs(dipNow) / 1000000u) + 1u);
         else dipTimer->cancelTimeout();
         if (hidden && published) return;
         setBatteryInstalled(s.present);
@@ -654,6 +674,7 @@ class Tb710fuBattery : public IOPMPowerSource {
                 __atomic_store_n(&gBatteryTempMach, 0ull, __ATOMIC_RELEASE);
                 __atomic_store_n(&gBatteryTempDeciC, -1, __ATOMIC_RELAXED);
                 self->awake.linkLost();
+                self->endDip();
                 self->wasUp = false;
             }
             const bool before = self->wasUp;
@@ -682,6 +703,7 @@ class Tb710fuBattery : public IOPMPowerSource {
                 __atomic_store_n(&gBatteryTempMach, 0ull, __ATOMIC_RELEASE);
                 __atomic_store_n(&gBatteryTempDeciC, -1, __ATOMIC_RELAXED);
                 self->awake.linkLost();
+                self->endDip();
                 printf("TB710FU battery: channel down\n");
             }
         }

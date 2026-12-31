@@ -8,17 +8,19 @@
 // charging tablet in dark wake. No I/O; the caller owns the assertion and the clock.
 struct Tb710fuChargeAwake {
     enum Reason : uint32_t {
-        Disabled, NoLink, NoPower, WeakSource, Full, Hot, Critical, NoReading,  // not held
+        Disabled, NoLink, NoPower, WeakSource, Full, Hot, Critical, NoReading, NotCharging,  // not held
         Charger, Grace                                                          // held
     };
     struct Input {
-        bool external, sourceKnown, full, critical, chargeKnown, tempValid;
+        bool external, sourceKnown, full, critical, chargeKnown, tempValid, charging;
         int type;       // POWER_SUPPLY_USB_TYPE
         int watts;      // input voltage times the source's current limit
         int percent;
         int tempDeciC;
     };
     static constexpr uint64_t kGraceNs = 60000000000ull;
+    // A charger that does not charge must not keep the tablet awake.
+    static constexpr uint64_t kIdleNs = 300000000000ull;
     // The age at which tb710fu_battery_temp_deci_c gives up on a reading.
     static constexpr uint64_t kTempMaxAgeNs = 180000000000ull;
     // A computer's port reads type 1, 5.1 V, 450 mA (2 W). 5 V at 1.5 A is 7 W or more.
@@ -27,10 +29,11 @@ struct Tb710fuChargeAwake {
     static constexpr int kRearmPercent = 95;
 
     bool linkUp, sampled, external, critical, good;
-    bool held, wasFull, wasHot;
+    bool held, wasFull, wasHot, stalled;
     Reason reason;
     uint32_t holds;
     uint64_t lostNs, tempNs;  // when the charger was last seen to go away; last valid temperature
+    uint64_t chargedNs;       // last seen charging, or the start of the wait for it
 
     void observe(const Input &in, uint64_t now)
     {
@@ -49,6 +52,11 @@ struct Tb710fuChargeAwake {
         if (!in.external) good = false;
         else if (in.sourceKnown) good = in.type != kTypeSdp && in.watts >= kMinWatts;
         if (before && !good) lostNs = now;
+        // A source that returns during a hold continues the wait; the short input drops must not restart it.
+        if (in.charging || (!held && good && !before)) {
+            chargedNs = now;
+            stalled = false;
+        }
     }
 
     void linkLost()
@@ -66,6 +74,8 @@ struct Tb710fuChargeAwake {
         if (wasHot) return set(false, Hot);
         if (!good && !(held && now - lostNs < kGraceNs)) return set(false, external ? WeakSource : NoPower);
         if (wasFull) return set(false, Full);
+        if (now - chargedNs >= kIdleNs) stalled = true;
+        if (stalled) return set(false, NotCharging);
         if (!sampled || !tempNs || now - tempNs >= kTempMaxAgeNs) return set(false, NoReading);
         return set(true, good ? Charger : Grace);
     }
@@ -80,7 +90,7 @@ struct Tb710fuChargeAwake {
     static const char *name(uint32_t reason)
     {
         static const char *const names[] = {"off", "no-link", "no-power", "weak-source", "full", "hot", "critical",
-                                            "no-reading", "charger", "power-lost-grace"};
+                                            "no-reading", "not-charging", "charger", "power-lost-grace"};
         return reason < sizeof(names) / sizeof(names[0]) ? names[reason] : "?";
     }
 

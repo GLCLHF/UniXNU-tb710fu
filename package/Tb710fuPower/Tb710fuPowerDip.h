@@ -33,7 +33,7 @@ struct Tb710fuPowerDip {
         return false;
     }
 
-    // Time until a hidden loss has to be reported, 0 when there is none.
+    // Time until a hidden loss has to be reported, 0 when there is none. Only for a reading hide() kept back.
     uint64_t leftNs(uint64_t now) const
     {
         if (!losing) return 0;

@@ -11,13 +11,13 @@ static constexpr uint64_t s = 1000000000ull;
 static A::Input charger()
 {
     return {.external = true, .sourceKnown = true, .full = false, .critical = false, .chargeKnown = true,
-            .tempValid = true, .type = 6, .watts = 19, .percent = 42, .tempDeciC = 309};
+            .tempValid = true, .charging = true, .type = 6, .watts = 19, .percent = 42, .tempDeciC = 309};
 }
 static A::Input port() { A::Input in = charger(); in.type = 1; in.watts = 2; return in; }
 static A::Input unplugged()
 {
     A::Input in = charger();
-    in.external = in.sourceKnown = false;
+    in.external = in.sourceKnown = in.charging = false;
     in.type = in.watts = 0;
     return in;
 }
@@ -160,6 +160,20 @@ int main()
         assert(step(a, unplugged(), 1004 * s));
         a.linkLost();
         assert(!a.decide(true, 1005 * s) && a.reason == A::NoLink);
+    }
+    {   // Power without charging: released after five minutes, also with input drops in between.
+        A::Input in = charger();
+        in.charging = false;
+        A a = holding(1000 * s);
+        assert(step(a, in, 1100 * s) && step(a, unplugged(), 1200 * s) && step(a, in, 1201 * s));
+        assert(step(a, in, 1300 * s - 1));
+        assert(!step(a, in, 1300 * s) && a.reason == A::NotCharging);
+        assert(!step(a, in, 9000 * s) && a.holds == 1);
+        assert(step(a, charger(), 9001 * s) && a.holds == 2);
+        // A new plug gets the same time to start charging.
+        A b{};
+        assert(step(b, in, 2000 * s) && step(b, in, 2299 * s) && !step(b, in, 2300 * s));
+        assert(!step(b, unplugged(), 2400 * s) && step(b, in, 2500 * s) && !step(b, in, 2800 * s));
     }
     {   // Switched off while held, and on again without a new reading.
         A a = holding(1000 * s);
