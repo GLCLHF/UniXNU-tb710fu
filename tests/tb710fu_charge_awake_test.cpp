@@ -168,6 +168,8 @@ int main()
         assert(step(a, in, 1100 * s) && step(a, unplugged(), 1200 * s) && step(a, in, 1201 * s));
         assert(step(a, in, 1300 * s - 1));
         assert(!step(a, in, 1300 * s) && a.reason == A::NotCharging);
+        for (uint64_t t = 1400 * s; t < 9000 * s; t += 120 * s)  // input drops after the release start no new hold
+            assert(!step(a, unplugged(), t) && !step(a, in, t + 1 * s));
         assert(!step(a, in, 9000 * s) && a.holds == 1);
         assert(step(a, charger(), 9001 * s) && a.holds == 2);
         // A new plug gets the same time to start charging.

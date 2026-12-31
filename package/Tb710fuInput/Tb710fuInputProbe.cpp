@@ -2540,6 +2540,8 @@ bool chargeAwakeHeld()
 void checkChargeDark(uint64_t now)
 {
     if (gCharger.isDark() || !chargeAwakeHeld() || __atomic_load_n(&gSleepGoing, __ATOMIC_ACQUIRE)) return;
+    // Without the capability notices nothing here can tell a dark wake from a full one.
+    if (!gCapabilityNotices || __atomic_load_n(&gFullWake, __ATOMIC_ACQUIRE)) return;
     if (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&gChargeDark, 1u, __ATOMIC_SEQ_CST);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_SEQ_CST);
@@ -2550,7 +2552,6 @@ void checkChargeDark(uint64_t now)
         }
         TB710FU_LOG("standby: charging, staying in dark wake (cover=%d)\n", coverPinClosed() ? 1 : 0);
     }
-    if (__atomic_load_n(&gFullWake, __ATOMIC_ACQUIRE)) return;
     // The cover may close, or the hold may start, after the system went dark.
     if (__atomic_load_n(&gCoverClosed, __ATOMIC_ACQUIRE) == 1 && tb710fu_backlight_is_off())
         __atomic_store_n(&tb710fu_panel_hold, 1u, __ATOMIC_RELEASE);
@@ -2892,6 +2893,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
     } else if (message == kIOMessageSystemHasPoweredOn) {
         // Out of a held dark wake the wake flags are those of an older sleep; the key thread has lit the panel.
         const bool chargeDark = __atomic_exchange_n(&gChargeDark, 0u, __ATOMIC_ACQ_REL) != 0u;
+        __atomic_store_n(&gFullWake, 1u, __ATOMIC_RELEASE);  // also when a dark wake was promoted on its way
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         const auto &st = armcpu_sleep_stats;

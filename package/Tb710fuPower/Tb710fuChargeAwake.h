@@ -52,8 +52,8 @@ struct Tb710fuChargeAwake {
         if (!in.external) good = false;
         else if (in.sourceKnown) good = in.type != kTypeSdp && in.watts >= kMinWatts;
         if (before && !good) lostNs = now;
-        // A source that returns during a hold continues the wait; the short input drops must not restart it.
-        if (in.charging || (!held && good && !before)) {
+        // A new plug starts the wait again; the short input drops must not, held or not.
+        if (in.charging || (!held && good && !before && (!lostNs || now - lostNs >= kGraceNs))) {
             chargedNs = now;
             stalled = false;
         }

@@ -428,11 +428,15 @@ class Tb710fuBattery : public IOPMPowerSource {
     // The link died while a loss was hidden: nothing will confirm it any more, so report it now.
     void endDip() {
         dipTimer->cancelTimeout();
-        if (dip.losing && published) {
+        if (!dip.losing) return;
+        if (published) {
             setExternalConnected(false);
             setExternalChargeCapable(false);
             setIsCharging(false);
             flag("AppleRawExternalConnected", false);
+            setAdapterInfo(0);
+            setTimeRemaining(0xffff);
+            tb710fu_smc_update(batteryInstalled(), false, (int)voltage());
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
                 root->receivePowerNotification(1u << 18);  // kIOPMSetACAdaptorConnected, as in publish()
