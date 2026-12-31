@@ -39,8 +39,11 @@ static bool scan_waiting;
 static int narrow_enabled; /* kern.tb710fu_wifi_scan_narrow */
 static int reuse_seconds; /* kern.tb710fu_wifi_scan_reuse */
 static uint32_t reuse_count;
-/* When the snapshot was taken, if a full scan made it since the radio came on; else 0. */
+/* When the snapshot was taken, if a full scan made it and no join, link loss or
+ * radio change came after it; else 0. */
 static u64 full_snapshot_ms;
+#define REUSE_MAX 2 /* answers per full scan: the repeats seen after a wake */
+static unsigned reuse_run;
 static struct nw_scan_narrow narrow;
 static struct nw_bss_info *bss_spare; /* to merge an older snapshot; allocated on first use */
 static bool spare_tried, sleep_tracked;
@@ -270,6 +273,7 @@ static void note_attempt(unsigned gen, unsigned mhz, unsigned stage, int result,
   lx_shared_spin_unlock(&boundary_lock);
 }
 static void clear_connection(unsigned state) {
+  full_snapshot_ms = 0;
   menu_tx_until = menu_hold_until = 0;
   hint_awaiting_auth = false;
   status.tx_rate_100kbps = 0;
@@ -287,7 +291,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
     if (renewed) { found = scan_snapshot(dev); nw_wifi_stats.scans++; }
     lx_log(6, "wifi: scan done gen=%llu status=%d", (unsigned long long)view->header.generation, result);
     lx_shared_spin_lock(&boundary_lock);
-    if (renewed) full_snapshot_ms = !narrow.running && narrow.complete && !radio.transition ? bss_snapshot_ms : 0;
+    if (renewed) { full_snapshot_ms = !narrow.running && narrow.complete && !radio.transition ? bss_snapshot_ms : 0; reuse_run = 0; }
     const u32 took = status.state < NW_STA_AUTH ? jiffies_to_msecs(jiffies - narrow_start) : 0;
     if (nw_scan_narrow_finish(&narrow, !result, found, scan_waiting && !ui.operation && narrow_idle(),
                               request_elapsed(), took) == NW_SCAN_FOLLOW_UP) {
@@ -416,15 +420,21 @@ int nw_mainline_init(void) {
   nw_cfg80211_observe(&callbacks);
   return 0;
 }
-/* Under boundary_lock. A named request needs the name in the snapshot. */
-static bool reusable(const u8 *ssid, size_t length) {
-  const u64 now = lx_boottime_ns() / 1000000ULL;
-  if (!full_snapshot_ms || !bss_count || now < full_snapshot_ms ||
-      now - full_snapshot_ms >= 1000ULL * (unsigned)nw_wifi_scan_reuse_get()) return false;
-  if (!length) return true;
+static bool in_snapshot(const u8 *ssid, size_t length) {
   for (unsigned i = 0; i < bss_count; i++)
-    if (bsses[i].ssid_len == length && !memcmp(bsses[i].ssid, ssid, length)) return true;
+    if (length && bsses[i].ssid_len == length && !memcmp(bsses[i].ssid, ssid, length)) return true;
   return false;
+}
+/* Under boundary_lock. A request that was not fully understood gets a real
+ * scan, and so does one whose names are all missing from the snapshot. */
+static bool reusable(const u8 *ssid, size_t length, const struct nw_scan_want *want) {
+  const u64 now = lx_boottime_ns() / 1000000ULL;
+  if (!full_snapshot_ms || !bss_count || reuse_run >= REUSE_MAX || !want || !want->channels || now < full_snapshot_ms ||
+      now - full_snapshot_ms >= 1000ULL * (unsigned)nw_wifi_scan_reuse_get()) return false;
+  if (length && !in_snapshot(ssid, length)) return false;
+  for (unsigned i = 0; i < want->names; i++)
+    if (in_snapshot(want->name[i].bytes, want->name[i].length)) return true;
+  return !want->names;
 }
 static int request_scan(const u8 *ssid, size_t length, bool menu, const struct nw_scan_want *want) {
   if (length > 32 || (length && !ssid)) return -EINVAL;
@@ -455,10 +465,10 @@ static int request_scan(const u8 *ssid, size_t length, bool menu, const struct n
     menu_scan_after = now + MENU_SCAN_INTERVAL_MS;
   }
   /* After a wake macOS asks for the same full scan up to three times in a row.
-   * An answer from here never renews the snapshot, so a real scan soon follows. */
+   * An answer from here never renews the snapshot. */
   if (menu && status.state < NW_STA_AUTH && !join_waiting && !ui.operation && !radio.transition &&
-      reusable(ssid, length)) {
-    __atomic_add_fetch(&reuse_count, 1u, __ATOMIC_RELAXED);
+      reusable(ssid, length, want)) {
+    reuse_run++; __atomic_add_fetch(&reuse_count, 1u, __ATOMIC_RELAXED);
     lx_shared_spin_unlock(&boundary_lock); return NW_MENU_REUSED;
   }
   if (!ui.operation || ui.operation == NW_CONTROL_SCAN_REQUEST) {
@@ -550,7 +560,7 @@ void nw_wifi_power(int enabled) {
     return;
   }
   if (changed) {
-    radio.transition = true; full_snapshot_ms = 0;
+    radio.transition = true;
     memset(&missed_hint, 0, sizeof(missed_hint));
     memzero_explicit(&ui, sizeof(ui));
     join_waiting = false; join_attempts = 0;
