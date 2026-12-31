@@ -21,9 +21,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
-#endif
 #include <kern/clock.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
@@ -36,6 +34,8 @@
 #include <pexpert/pexpert.h>
 #include "QcomUcsi.h"
 #include "QcomAltmode.h"
+#include "Tb710fuChargeAwake.h"
+#include "Tb710fuPowerDip.h"
 extern "C" {
 #include "Tb710fuBattmgr.h"
 #include "Tb710fuPowerLink.h"
@@ -46,6 +46,7 @@ void tb710fu_smc_update(bool present, bool external, int32_t voltage_mv);
 extern "C" Tb710fuPowerLink *tb710fu_power_link_acquire(const char *, uint32_t, uint32_t,
                                                         const Tb710fuPowerLinkClient *, void *) __attribute__((weak_import));
 extern "C" int tb710fu_power_link_send(Tb710fuPowerLink *, const void *, uint32_t) __attribute__((weak_import));
+extern "C" int tb710fu_adsp_has_fatal(void) __attribute__((weak_import));
 extern "C" void tb710fu_otg_ucsi_update(int connected, int usb, int partner, uint32_t status) __attribute__((weak_import));
 extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uint8_t mux_ctrl,
                                           uint16_t svid, uint8_t pin_assignment,
@@ -191,6 +192,17 @@ void registerChargeTrace()
     sysctl_register_oid(&oid);
 }
 
+// kern.tb710fu_charge_awake. The assertion changes only on the battery's work loop; the rest is for the readers.
+int32_t gAwakeMode;
+uint32_t gAwakeHeld, gAwakeReason, gAwakeHolds, gAwakeHeldS;
+
+uint64_t uptimeNs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
 bool hasSampleFields(uint32_t valid, uint32_t fields)
 {
     return (valid & fields) == fields;
@@ -223,7 +235,7 @@ class Tb710fuBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(Tb710fuBattery)
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *request = nullptr, *refresh = nullptr;
-    IOTimerEventSource *ucsiTimer = nullptr;
+    IOTimerEventSource *ucsiTimer = nullptr, *awakeTimer = nullptr, *dipTimer = nullptr;
     IOInterruptEventSource *inbox = nullptr;
     IOSimpleLock *ringLock = nullptr;
     struct {uint32_t length; uint8_t data[kMessage];} ring[kRing];
@@ -245,6 +257,10 @@ class Tb710fuBattery : public IOPMPowerSource {
     bool ucsiEnabled = true;
     uint32_t sdpLimit = 0;
     Tb710fuPowerLink *link = nullptr;
+    Tb710fuChargeAwake awake = {};
+    Tb710fuPowerDip dip = {};
+    IOPMDriverAssertionID awakeAssertion = kIOPMUndefinedDriverAssertionID;
+    uint64_t awakeSinceNs = 0, awakeTotalNs = 0;
 
     static void linkState(void *context, int up) {
         Tb710fuBattery *self = static_cast<Tb710fuBattery *>(context);
@@ -374,6 +390,41 @@ class Tb710fuBattery : public IOPMPowerSource {
         native_battery_raw[8] = bm.last_timeout;
         native_battery_raw[9] = (bm.valid >> BmCtrlLimit) & 1 ? bm.value[BmCtrlLimit] : -1;
     }
+    // Creating and releasing only queue an event for the root domain's own work loop.
+    void updateAwake() {
+        const uint64_t now = uptimeNs();
+        if (tb710fu_adsp_has_fatal && tb710fu_adsp_has_fatal()) awake.linkLost();
+        const bool hold = awake.decide(__atomic_load_n(&gAwakeMode, __ATOMIC_ACQUIRE) != 0, now);
+        IOPMrootDomain *root = IOService::getPMRootDomain();
+        if (root && hold && awakeAssertion == kIOPMUndefinedDriverAssertionID) {
+            awakeAssertion = root->createPMAssertion(kIOPMDriverAssertionCPUBit, kIOPMDriverAssertionLevelOn,
+                                                     this, "TB710FU charging");
+            if (awakeAssertion != kIOPMUndefinedDriverAssertionID) {
+                awakeSinceNs = now;
+                printf("TB710FU battery: charge-awake held\n");
+            }
+        } else if (root && !hold && awakeAssertion != kIOPMUndefinedDriverAssertionID) {
+            root->releasePMAssertion(awakeAssertion);
+            awakeAssertion = kIOPMUndefinedDriverAssertionID;
+            awakeTotalNs += now - awakeSinceNs;
+            printf("TB710FU battery: charge-awake released (%s)\n", Tb710fuChargeAwake::name(awake.reason));
+        }
+        if (const uint64_t left = awake.graceLeftNs(now)) awakeTimer->setTimeoutMS((uint32_t)(left / 1000000u) + 1u);
+        else awakeTimer->cancelTimeout();
+
+        const bool held = awakeAssertion != kIOPMUndefinedDriverAssertionID;
+        __atomic_store_n(&gAwakeHeldS, (uint32_t)((awakeTotalNs + (held ? now - awakeSinceNs : 0)) / 1000000000u), __ATOMIC_RELAXED);
+        __atomic_store_n(&gAwakeHolds, awake.holds, __ATOMIC_RELAXED);
+        __atomic_store_n(&gAwakeReason, awake.reason, __ATOMIC_RELAXED);
+        __atomic_store_n(&gAwakeHeld, held ? 1u : 0u, __ATOMIC_RELEASE);
+    }
+    static void awakeAction(OSObject *owner, IOTimerEventSource *) {
+        if (Tb710fuBattery *self = OSDynamicCast(Tb710fuBattery, owner)) self->updateAwake();
+    }
+    static void dipAction(OSObject *owner, IOTimerEventSource *) {
+        Tb710fuBattery *self = OSDynamicCast(Tb710fuBattery, owner);
+        if (self && self->wasUp) self->publish();
+    }
     void publish() {
         Tb710fuBatterySnapshot s = {};
         tb710fu_battmgr_snapshot(&bm, &s);
@@ -387,6 +438,18 @@ class Tb710fuBattery : public IOPMPowerSource {
             __atomic_store_n(&gBatteryTempMach, 0ull, __ATOMIC_RELEASE);
             __atomic_store_n(&gBatteryTempDeciC, -1, __ATOMIC_RELAXED);
         }
+        const int adapterMa = s.usb_max_ua > 0 ? s.usb_max_ua / 1000 : s.adapter_ma;
+        const int adapterWatts = s.external
+            ? (int)(((int64_t)s.adapter_mv * adapterMa + 500000) / 1000000)
+            : 0;
+        const Tb710fuChargeAwake::Input source = {
+            .external = s.external != 0, .sourceKnown = s.adapter_mv > 0 && s.usb_max_ua > 0,
+            .full = s.fully_charged != 0, .critical = s.critical && s.charge_known, .chargeKnown = s.charge_known != 0,
+            .tempValid = s.temperature_valid != 0, .type = s.adapter_type, .watts = adapterWatts,
+            .percent = s.percent, .tempDeciC = (s.temperature + (s.temperature >= 0 ? 5 : -5)) / 10,
+        };
+        awake.observe(source, uptimeNs());
+        updateAwake();
         if (IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE)) {
             const PowerSample sample = {s, bm.valid, bm.cycles_done, sampleMach};
             const uint64_t wall = wallS();
@@ -395,6 +458,12 @@ class Tb710fuBattery : public IOPMPowerSource {
             recordPdTraceLocked(s, ucsi.status_valid ? ucsi.status : 0u, ucsi.status_valid ? ucsi.rdo : 0u, wall);
             IOSimpleLockUnlock(lock);
         }
+        // Everything above keeps the raw reading; macOS keeps the previous one during a short loss.
+        const uint64_t dipNow = uptimeNs();
+        const bool hidden = dip.hide(s.external_known != 0, s.external != 0, dipNow);
+        if (const uint64_t left = dip.leftNs(dipNow)) dipTimer->setTimeoutMS((uint32_t)(left / 1000000u) + 1u);
+        else dipTimer->cancelTimeout();
+        if (hidden && published) return;
         setBatteryInstalled(s.present);
         if (s.external_known) {
             setExternalConnected(s.external);
@@ -413,10 +482,6 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (s.cycles > 0) setCycleCount((unsigned)s.cycles);
         setTimeRemaining(s.charging ? (s.time_to_full_min >= 0 ? s.time_to_full_min : 0xffff)
                                     : (s.time_to_empty_min >= 0 ? s.time_to_empty_min : 0xffff));
-        const int adapterMa = s.usb_max_ua > 0 ? s.usb_max_ua / 1000 : s.adapter_ma;
-        const int adapterWatts = s.external
-            ? (int)(((int64_t)s.adapter_mv * adapterMa + 500000) / 1000000)
-            : 0;
         setAdapterInfo(s.external ? (adapterWatts > 0 ? adapterWatts : 1) : 0);
         if (!serialPublished) {
             if (const OSSymbol *ser = OSSymbol::withCString("TB710FU-BAT-0001")) {
@@ -567,6 +632,7 @@ class Tb710fuBattery : public IOPMPowerSource {
     }
     void handle(int result) {
         if (result == BmCycleDone) publish();
+        else updateAwake();
         pump();
         counters();
     }
@@ -587,6 +653,7 @@ class Tb710fuBattery : public IOPMPowerSource {
                 self->bm.sdp_limit_ua = self->sdpLimit;
                 __atomic_store_n(&gBatteryTempMach, 0ull, __ATOMIC_RELEASE);
                 __atomic_store_n(&gBatteryTempDeciC, -1, __ATOMIC_RELAXED);
+                self->awake.linkLost();
                 self->wasUp = false;
             }
             const bool before = self->wasUp;
@@ -614,9 +681,11 @@ class Tb710fuBattery : public IOPMPowerSource {
                 self->bm.sdp_limit_ua = self->sdpLimit;
                 __atomic_store_n(&gBatteryTempMach, 0ull, __ATOMIC_RELEASE);
                 __atomic_store_n(&gBatteryTempDeciC, -1, __ATOMIC_RELAXED);
+                self->awake.linkLost();
                 printf("TB710FU battery: channel down\n");
             }
         }
+        self->updateAwake();
         for (;;) {
             uint8_t data[kMessage];
             uint32_t length = 0;
@@ -690,7 +759,11 @@ public:
         request = IOTimerEventSource::timerEventSource(this, &Tb710fuBattery::requestAction);
         refresh = IOTimerEventSource::timerEventSource(this, &Tb710fuBattery::refreshAction);
         ucsiTimer = IOTimerEventSource::timerEventSource(this, &Tb710fuBattery::ucsiAction);
-        if (!loop || !ringLock || !inbox || !request || !refresh || !ucsiTimer ||
+        awakeTimer = IOTimerEventSource::timerEventSource(this, &Tb710fuBattery::awakeAction);
+        dipTimer = IOTimerEventSource::timerEventSource(this, &Tb710fuBattery::dipAction);
+        if (!loop || !ringLock || !inbox || !request || !refresh || !ucsiTimer || !awakeTimer || !dipTimer ||
+            loop->addEventSource(dipTimer) != kIOReturnSuccess ||
+            loop->addEventSource(awakeTimer) != kIOReturnSuccess ||
             loop->addEventSource(inbox) != kIOReturnSuccess || loop->addEventSource(request) != kIOReturnSuccess ||
             loop->addEventSource(refresh) != kIOReturnSuccess || loop->addEventSource(ucsiTimer) != kIOReturnSuccess)
             return false;
@@ -711,11 +784,60 @@ public:
         inbox->interruptOccurred(nullptr, nullptr, 0);
         return true;
     }
+    void awakeModeChanged() { inbox->interruptOccurred(nullptr, nullptr, 0); }
 };
 OSDefineMetaClassAndStructors(Tb710fuBattery, IOPMPowerSource)
 
 // Called by Macos27Services.cpp before postModLoad (the constructor below is deferred, like the AES class).
 extern "C" void tb710fu_battery_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuBattery.cpp");
+
+namespace {
+Tb710fuBattery *gAwakeBattery;
+struct sysctl_oid gAwakeOid, gAwakeStatusOid;
+
+int awakeControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int mode = __atomic_load_n(&gAwakeMode, __ATOMIC_ACQUIRE);
+    const int error = sysctl_handle_int(oid, &mode, 0, req);
+    if (error || !req->newptr) return error;
+    if (mode < 0 || mode > 1) return EINVAL;
+    __atomic_store_n(&gAwakeMode, mode, __ATOMIC_RELEASE);
+    gAwakeBattery->awakeModeChanged();
+    return 0;
+}
+
+int awakeStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char text[128];
+    const int length = snprintf(text, sizeof(text), "mode=%d held=%u reason=%s holds=%u held_s=%u",
+        __atomic_load_n(&gAwakeMode, __ATOMIC_ACQUIRE), __atomic_load_n(&gAwakeHeld, __ATOMIC_ACQUIRE),
+        Tb710fuChargeAwake::name(__atomic_load_n(&gAwakeReason, __ATOMIC_RELAXED)),
+        __atomic_load_n(&gAwakeHolds, __ATOMIC_RELAXED), __atomic_load_n(&gAwakeHeldS, __ATOMIC_RELAXED));
+    if (length < 0) return EIO;
+    return SYSCTL_OUT(req, text, (size_t)length + 1);
+}
+
+void registerAwakeControl(Tb710fuBattery *battery)
+{
+    gAwakeBattery = battery;
+    gAwakeOid.oid_parent = gAwakeStatusOid.oid_parent = &sysctl__kern_children;
+    gAwakeOid.oid_number = gAwakeStatusOid.oid_number = OID_AUTO;
+    gAwakeOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gAwakeOid.oid_name = "tb710fu_charge_awake";
+    gAwakeOid.oid_handler = awakeControl;
+    gAwakeOid.oid_fmt = "I";
+    gAwakeOid.oid_descr = "TB710FU stay in dark wake while a charger fills the battery (0=off 1=on)";
+    gAwakeOid.oid_version = SYSCTL_OID_VERSION;
+    gAwakeStatusOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gAwakeStatusOid.oid_name = "tb710fu_charge_awake_status";
+    gAwakeStatusOid.oid_handler = awakeStatus;
+    gAwakeStatusOid.oid_fmt = "A";
+    gAwakeStatusOid.oid_descr = "TB710FU charge_awake: held or not, reason, times and seconds held";
+    gAwakeStatusOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gAwakeOid);
+    sysctl_register_oid(&gAwakeStatusOid);
+}
+} // namespace
 
 extern "C" int tb710fu_battery_temp_deci_c(void)
 {
@@ -727,6 +849,12 @@ extern "C" int tb710fu_battery_temp_deci_c(void)
     absolutetime_to_nanoseconds(now - ts, &ageNs);
     if (ageNs > 180000000000ULL) return -1;
     return static_cast<int>(__atomic_load_n(&gBatteryTempDeciC, __ATOMIC_RELAXED));
+}
+
+// Whether the charging assertion keeps the system out of sleep (kern.tb710fu_charge_awake).
+extern "C" int tb710fu_charge_awake_held(void)
+{
+    return __atomic_load_n(&gAwakeHeld, __ATOMIC_ACQUIRE) != 0u;
 }
 
 // 1 external power, 0 none, -1 unknown or older than one missed refresh.
@@ -829,5 +957,6 @@ extern "C" void tb710fu_battery_start(void)
         return;
     }
     registerChargeTrace();
+    registerAwakeControl(battery);
     battery->release();  // the platform's attachment keeps it
 }

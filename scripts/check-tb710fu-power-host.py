@@ -16,6 +16,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / 'package/Tb710fuPower'
 TEST = ROOT / 'tests/tb710fu_battmgr_test.c'
+AWAKE_TEST = ROOT / 'tests/tb710fu_charge_awake_test.cpp'
+DIP_TEST = ROOT / 'tests/tb710fu_power_dip_test.cpp'
 OUT = ROOT / 'build/tb710fu-power-host'
 
 
@@ -38,6 +40,18 @@ def build(cc, sources, binary, sanitizers):
     command += [*map(str, sources), '-o', str(binary)]
     result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     return command, result
+
+
+def check_policies():
+    """When the charging assertion is held, and which power losses macOS is told about."""
+    cxx = next((found for name in ('g++', 'clang++', 'c++') if (found := shutil.which(name))), None)
+    if not cxx:
+        raise SystemExit('no host C++ compiler (g++, clang++ or c++)')
+    for test in (AWAKE_TEST, DIP_TEST):
+        binary = OUT / test.stem
+        subprocess.run([cxx, '-std=c++20', '-g', '-O1', '-Wall', '-Wextra', '-Werror',
+                        str(test), '-o', str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
 
 
 def main():
@@ -75,6 +89,7 @@ def main():
     if run.returncode:
         print('host checks failed')
         return 1
+    check_policies()
     print(f'host checks passed: {binary}')
     return 0
 
